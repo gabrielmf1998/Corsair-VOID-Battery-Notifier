@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Corsair VOID Battery Notifier
+GenericName=Headset battery monitor
+Comment=Corsair VOID headset battery in the system tray
+Exec=/usr/bin/corsair-void-notifier
+Icon=corsair-void-notifier
+Terminal=false
+Categories=Utility;Monitor;
+Keywords=corsair;void;headset;battery;tray;
+X-GNOME-UsesNotifications=true

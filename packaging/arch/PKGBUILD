@@ -1,0 +1,35 @@
+# Maintainer: Gabriel Marques Ferrarezi <110578985+gabrielmf1998@users.noreply.github.com>
+pkgname=corsair-void-battery-notifier
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Corsair VOID headset battery notifier for the system tray"
+arch=('any')
+url="https://github.com/gabrielmf1998/Corsair-VOID-Battery-Notifier"
+license=('MIT')
+depends=('python' 'pyside6')
+optdepends=('sound-theme-freedesktop: extra alert sounds'
+            'plasma-workspace: KDE battery sounds (battery-caution, battery-full)')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+
+    install -d "$pkgdir/usr/share/$pkgname/voidtray"
+    install -m 0644 voidtray/*.py "$pkgdir/usr/share/$pkgname/voidtray/"
+
+    install -Dm 0755 packaging/corsair-void-notifier \
+        "$pkgdir/usr/bin/corsair-void-notifier"
+    install -Dm 0644 systemd/corsair-void-notifier.service \
+        "$pkgdir/usr/lib/systemd/user/corsair-void-notifier.service"
+    install -Dm 0644 systemd/corsair-void-notifier.desktop \
+        "$pkgdir/usr/share/applications/corsair-void-notifier.desktop"
+
+    for size in 48 64 128 256; do
+        install -Dm 0644 "assets/corsair-void-notifier-${size}.png" \
+            "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/corsair-void-notifier.png"
+    done
+
+    install -Dm 0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm 0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
