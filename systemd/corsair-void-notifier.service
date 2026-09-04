@@ -9,8 +9,14 @@ Type=simple
 ExecStart=/usr/bin/corsair-void-notifier
 Restart=on-failure
 RestartSec=5
-# only reads sysfs and draws; it has no business on a network
-PrivateNetwork=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+# Até a 1.0 isto tinha PrivateNetwork=yes, porque o app só lia sysfs e desenhava.
+# A 2.0 tem "Check for updates", que fala com api.github.com quando alguém pede,
+# e a checagem automática (desligada por padrão). Se você não quer isso, deixe a
+# checagem automática desligada e devolva a linha abaixo — o resto do app não
+# usa rede nenhuma, e o botão simplesmente vai falhar dizendo que não alcançou.
+#PrivateNetwork=yes
 
 [Install]
 WantedBy=graphical-session.target

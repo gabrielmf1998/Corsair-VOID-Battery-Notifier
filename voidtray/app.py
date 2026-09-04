@@ -1,43 +1,53 @@
-"""Bandeja que monitora a bateria do headset Corsair VOID. Só isso, e offline."""
+"""Bandeja que monitora a bateria do headset Corsair VOID."""
 
 from __future__ import annotations
 
 import subprocess
+import time
 
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from . import icons, sounds
+from . import __version__, effects, icons, prefs, shapes, sounds, updates
 from .battery import BatteryMonitor, Reading
-
-POLL_MS = 8000        # o driver atualiza devagar; 8s é de sobra
-FRAME_MS = 70         # só roda quando há animação
-WARN_LEVELS = (20, 10, 5)
-CRITICAL_AT = 10      # daqui pra baixo, além do aviso, toca som
-UNIT = "corsair-void-notifier.service"
+from .config import Config
 
 APP_NAME = "VOID Battery"
+# a instalação por pacote usa o primeiro; a instalação por fonte antiga, o segundo
+UNITS = ("corsair-void-notifier.service", "void-tray.service")
+DAY = 86400
 
 
 class Tray(QSystemTrayIcon):
     def __init__(self) -> None:
         super().__init__()
-        self.settings = QSettings("void-tray", "void-tray")
+        self.cfg = Config()
         self.monitor = BatteryMonitor()
-        self.player = sounds.Player()
+        self.player = sounds.Player(self.cfg["snd_volume"])
         self.reading = Reading()
         self.phase = 0.0
-        self._warned: int | None = None
+        self.dialog: prefs.Preferences | None = None
+        self.pending_update = None
+
+        # memória dos avisos, pra não repetir a cada leitura
+        self._warned_at_level: int | None = None
+        self._warned_time = 0.0
         self._was_present: bool | None = None
-        self._was_full = False
+        self._was_status = ""
+        self._full_since = 0.0
+
+        self.checker = updates.Checker(self)
+        self.checker.finished.connect(self._update_result)
 
         self._build_menu()
         self.activated.connect(self._on_activated)
+        self.messageClicked.connect(self._on_message_clicked)
+        self.cfg.changed.connect(self._on_config_changed)
 
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self.refresh)
-        self.poll_timer.start(POLL_MS)
+        self.poll_timer.start(self.cfg["poll_s"] * 1000)
 
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self._tick)
@@ -45,67 +55,49 @@ class Tray(QSystemTrayIcon):
         self.refresh()
         self.show()
 
-    # ── preferências ────────────────────────────────────────
-    def _get(self, key: str, default):
-        value = self.settings.value(key, default)
-        if isinstance(default, bool):
-            return self.settings.value(key, default, type=bool)
-        return value
+        if self.cfg["update_auto"]:
+            QTimer.singleShot(30_000, self.auto_check_updates)
 
-    @property
-    def style_name(self) -> str:
-        s = self._get("style", "headset")
-        return s if s in icons.STYLES else "headset"
+    # ── aparência ───────────────────────────────────────────
+    def look(self) -> icons.Look:
+        c = self.cfg
+        return icons.Look(style=c["style"], scheme=c["scheme"],
+                          custom=c["custom_color"], glow=c["glow"],
+                          weight=c["weight"], show_number=c["show_number"],
+                          low_at=c.low_at, crit_at=c.crit_at)
 
-    @property
-    def scheme(self) -> str:
-        s = self._get("scheme", "level")
-        return s if s in icons.SCHEMES else "level"
+    def current_effect(self) -> str:
+        """Qual animação vale agora. A ordem aqui é a prioridade dos estados."""
+        c = self.cfg
+        r = self.reading
+        if not c["anim"] or not r.present:
+            return "none"
+        if self.is_full(r):
+            limit = c["full_seconds"]
+            if limit and self._full_since and time.time() - self._full_since > limit:
+                return c["fx_idle"]
+            return c["fx_full"]
+        if r.status == "charging":
+            return c["fx_charging"]
+        if r.held:
+            # valor segurado: não pode disparar alarme visual sobre número falso
+            return c["fx_idle"]
+        if r.level <= c.crit_at:
+            return c["fx_critical"]
+        if r.level <= c.low_at:
+            return c["fx_low"]
+        return c["fx_idle"]
 
-    @property
-    def animate(self) -> bool:
-        return self._get("animate", True)
-
-    @property
-    def notify(self) -> bool:
-        return self._get("notify", True)
-
-    @property
-    def snd_critical(self) -> str:
-        return self._get("sound_critical", sounds.default_for("critical"))
-
-    @property
-    def snd_full(self) -> str:
-        return self._get("sound_full", sounds.default_for("full"))
-
-    # ── autostart ───────────────────────────────────────────
-    @staticmethod
-    def _unit_enabled() -> bool:
-        try:
-            out = subprocess.run(["systemctl", "--user", "is-enabled", UNIT],
-                                 capture_output=True, text=True, timeout=4)
-            return out.stdout.strip() == "enabled"
-        except (OSError, subprocess.SubprocessError):
+    def is_full(self, r: Reading) -> bool:
+        if not r.present:
             return False
-
-    def _set_autostart(self, on: bool) -> None:
-        verb = "enable" if on else "disable"
-        try:
-            subprocess.run(["systemctl", "--user", verb, UNIT],
-                           capture_output=True, timeout=8)
-        except (OSError, subprocess.SubprocessError):
-            pass
-        ok = self._unit_enabled()
-        self.act_boot.setChecked(ok)
-        if ok != on:
-            self._msg(APP_NAME,
-                      "Could not change autostart — is the service installed?")
+        return r.status == "full" or (not r.held and r.level >= self.cfg["full_at"])
 
     # ── menu ────────────────────────────────────────────────
     def _build_menu(self) -> None:
         self.menu = QMenu()
 
-        self.header = QAction("...", self.menu)
+        self.header = QAction("…", self.menu)
         self.header.setEnabled(False)
         self.menu.addAction(self.header)
         self.subheader = QAction("", self.menu)
@@ -113,88 +105,90 @@ class Tray(QSystemTrayIcon):
         self.menu.addAction(self.subheader)
         self.menu.addSeparator()
 
+        act_prefs = QAction("Preferences…", self.menu)
+        act_prefs.triggered.connect(self.open_preferences)
+        self.menu.addAction(act_prefs)
+
         icon_menu = self.menu.addMenu("Icon")
-        g_icon = QActionGroup(icon_menu)
-        g_icon.setExclusive(True)
-        for key, label in icons.STYLES.items():
+        self.icon_group = QActionGroup(icon_menu)
+        self.icon_group.setExclusive(True)
+        for key, label in shapes.STYLES.items():
             act = QAction(label, icon_menu, checkable=True)
-            act.setChecked(key == self.style_name)
+            act.setChecked(key == self.cfg["style"])
+            act.setData(key)
             act.triggered.connect(lambda _=False, k=key: self._set("style", k))
-            g_icon.addAction(act)
+            self.icon_group.addAction(act)
             icon_menu.addAction(act)
 
-        color_menu = self.menu.addMenu("Color")
-        g_color = QActionGroup(color_menu)
-        g_color.setExclusive(True)
+        colour_menu = self.menu.addMenu("Colour")
+        self.colour_group = QActionGroup(colour_menu)
+        self.colour_group.setExclusive(True)
         for key, (label, _kind, _c) in icons.SCHEMES.items():
-            act = QAction(label, color_menu, checkable=True)
-            act.setChecked(key == self.scheme)
+            if key == "custom":
+                continue
+            act = QAction(label, colour_menu, checkable=True)
+            act.setChecked(key == self.cfg["scheme"])
+            act.setData(key)
             act.triggered.connect(lambda _=False, k=key: self._set("scheme", k))
-            g_color.addAction(act)
-            color_menu.addAction(act)
-
-        sound_menu = self.menu.addMenu("Sounds")
-        catalog = sounds.catalog()
-        for kind, title, current in (
-                ("sound_critical", "Critical battery", self.snd_critical),
-                ("sound_full", "Fully charged", self.snd_full)):
-            sub = sound_menu.addMenu(title)
-            group = QActionGroup(sub)
-            group.setExclusive(True)
-            for label, path in catalog:
-                act = QAction(label, sub, checkable=True)
-                act.setChecked(path == current)
-                act.triggered.connect(
-                    lambda _=False, k=kind, pth=path: self._set_sound(k, pth))
-                group.addAction(act)
-                sub.addAction(act)
-        sound_menu.addSeparator()
-        a_test_c = QAction("Test critical sound", sound_menu)
-        a_test_c.triggered.connect(lambda: self.player.play(self.snd_critical))
-        sound_menu.addAction(a_test_c)
-        a_test_f = QAction("Test full-charge sound", sound_menu)
-        a_test_f.triggered.connect(lambda: self.player.play(self.snd_full))
-        sound_menu.addAction(a_test_f)
+            self.colour_group.addAction(act)
+            colour_menu.addAction(act)
 
         self.act_anim = QAction("Animation", self.menu, checkable=True)
-        self.act_anim.setChecked(self.animate)
-        self.act_anim.triggered.connect(lambda v: self._set("animate", v))
+        self.act_anim.setChecked(self.cfg["anim"])
+        self.act_anim.triggered.connect(lambda v: self._set("anim", v))
         self.menu.addAction(self.act_anim)
 
-        self.act_notify = QAction("Low battery warnings", self.menu, checkable=True)
-        self.act_notify.setChecked(self.notify)
+        self.act_notify = QAction("Notifications", self.menu, checkable=True)
+        self.act_notify.setChecked(self.cfg["notify"])
         self.act_notify.triggered.connect(lambda v: self._set("notify", v))
         self.menu.addAction(self.act_notify)
 
-        self.act_boot = QAction("Start at login", self.menu, checkable=True)
-        self.act_boot.setChecked(self._unit_enabled())
-        self.act_boot.triggered.connect(self._set_autostart)
-        self.menu.addAction(self.act_boot)
-
         self.menu.addSeparator()
+        act_update = QAction("Check for updates…", self.menu)
+        act_update.triggered.connect(self.manual_check_updates)
+        self.menu.addAction(act_update)
         act_why = QAction('Why the "~"?', self.menu)
-        act_why.triggered.connect(self._explain)
+        act_why.triggered.connect(self.explain)
         self.menu.addAction(act_why)
         act_diag = QAction("Copy diagnostics", self.menu)
-        act_diag.triggered.connect(self._copy_diag)
+        act_diag.triggered.connect(self.copy_diagnostics)
         self.menu.addAction(act_diag)
 
         self.menu.addSeparator()
+        self.act_boot = QAction("Start at login", self.menu, checkable=True)
+        self.act_boot.setChecked(self.autostart_enabled())
+        self.act_boot.triggered.connect(self._toggle_autostart)
+        self.menu.addAction(self.act_boot)
+
         act_quit = QAction("Quit", self.menu)
         act_quit.triggered.connect(QApplication.quit)
         self.menu.addAction(act_quit)
 
         self.setContextMenu(self.menu)
 
+    def _sync_menu(self) -> None:
+        for act in self.icon_group.actions():
+            act.setChecked(act.data() == self.cfg["style"])
+        for act in self.colour_group.actions():
+            act.setChecked(act.data() == self.cfg["scheme"])
+        self.act_anim.setChecked(self.cfg["anim"])
+        self.act_notify.setChecked(self.cfg["notify"])
+
     def _set(self, key: str, value) -> None:
-        self.settings.setValue(key, value)
+        self.cfg[key] = value
+
+    def _on_config_changed(self, key: str) -> None:
+        if key in ("poll_s", "*"):
+            self.poll_timer.setInterval(self.cfg["poll_s"] * 1000)
+        if key in ("snd_volume", "*"):
+            self.player.set_volume(self.cfg["snd_volume"])
+        self._sync_menu()
         self.refresh()
 
-    def _set_sound(self, key: str, path: str) -> None:
-        self.settings.setValue(key, path)
-        self.player.play(path)
-
     def _on_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.DoubleClick:
+            self.open_preferences()
+            return
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.MiddleClick):
             self.refresh()
             geo = self.geometry()
@@ -205,33 +199,46 @@ class Tray(QSystemTrayIcon):
     # ── ciclo ───────────────────────────────────────────────
     def refresh(self) -> None:
         self.reading = self.monitor.read()
+        self._track_transitions()
         self._update_visual()
         self._maybe_alert()
 
-        want = self.animate and icons.animates(self.reading.status,
-                                               self.reading.level)
-        if want and not self.anim_timer.isActive():
-            self.anim_timer.start(FRAME_MS)
-        elif not want and self.anim_timer.isActive():
+        fx = self.current_effect()
+        want = self.cfg["anim"] and not effects.is_static(fx)
+        interval = max(8, int(1000 / max(1, self.cfg["fps"])))
+        if want:
+            if not self.anim_timer.isActive() or self.anim_timer.interval() != interval:
+                self.anim_timer.start(interval)
+        elif self.anim_timer.isActive():
             self.anim_timer.stop()
             self.phase = 0.0
             self._update_visual()
 
     def _tick(self) -> None:
-        self.phase = (self.phase + 0.035) % 1.0
+        # a fase avança por segundo, não por quadro: mudar o fps muda a fluidez,
+        # não a velocidade da animação
+        step = self.cfg["speed"] / 100.0 * 0.9 / max(1, self.cfg["fps"])
+        self.phase = (self.phase + step) % 1.0
         self._update_visual()
+        if self.cfg["full_seconds"] and self._full_since:
+            if effects.is_static(self.current_effect()):
+                self.refresh()
 
     def _update_visual(self) -> None:
         r = self.reading
-        self.setIcon(icons.make_icon(self.style_name, r.level, r.status,
-                                     self.phase, self.scheme, r.present))
+        fx = self.current_effect()
+        self.setIcon(icons.make_icon(self.look(), r.level, r.status, r.present,
+                                     fx, self.phase,
+                                     animating=self.anim_timer.isActive()))
         if r.present:
             title = (r.model.replace("CORSAIR ", "")
                      .replace(" Wireless Gaming Dongle", ""))
             self.header.setText(f"{title} — {r.label}")
-            self.subheader.setText(
-                r.status_en + ("   ·   held value" if r.held else ""))
-            tip = [title, f"Battery: {r.label}", f"State: {r.status_en}"]
+            state = r.status_en
+            if self.is_full(r) and r.status != "full":
+                state = "fully charged"
+            self.subheader.setText(state + ("   ·   held value" if r.held else ""))
+            tip = [title, f"Battery: {r.label}", f"State: {state}"]
             if r.held:
                 tip.append(f"Raw driver reading: {r.raw}% "
                            "(discarded — it is voltage based)")
@@ -242,60 +249,200 @@ class Tray(QSystemTrayIcon):
             self.setToolTip("Headset disconnected")
 
     # ── avisos e sons ───────────────────────────────────────
+    def _track_transitions(self) -> None:
+        """Marca quando entrou em 'cheio', pra animação de carga completa expirar."""
+        if self.is_full(self.reading):
+            if not self._full_since:
+                self._full_since = time.time()
+        else:
+            self._full_since = 0.0
+
     def _maybe_alert(self) -> None:
+        c = self.cfg
         r = self.reading
+        now = time.time()
 
         if self._was_present is not None and r.present != self._was_present:
-            if self.notify:
-                self._msg(APP_NAME, "Headset connected" if r.present
-                          else "Headset disconnected")
+            if r.present:
+                self.notify(APP_NAME, "Headset connected", "conn")
+                self.play_sound(c["snd_conn"] if c["snd_conn_on"] else "")
+            else:
+                self.notify(APP_NAME, "Headset disconnected", "conn")
+                self.play_sound(c["snd_disc"] if c["snd_disc_on"] else "")
         self._was_present = r.present
 
         if not r.present:
-            self._was_full = False
+            self._was_status = ""
+            self._warned_at_level = None
             return
 
-        # carga completa: som uma vez, na transição
-        if r.status == "full":
-            if not self._was_full:
-                self._was_full = True
-                self.player.play(self.snd_full)
-                if self.notify:
-                    self._msg(f"{APP_NAME} — 100%", "Headset fully charged.")
-            self._warned = None
+        if r.status == "charging" and self._was_status not in ("charging", ""):
+            self.play_sound(c["snd_charge"] if c["snd_charge_on"] else "")
+
+        was_full = self._was_status == "full"
+        self._was_status = "full" if self.is_full(r) else r.status
+
+        if self.is_full(r):
+            if not was_full:
+                self.notify(f"{APP_NAME} — {r.level}%",
+                            "Headset fully charged.", "full")
+                self.play_sound(c["snd_full"] if c["snd_full_on"] else "")
+            self._warned_at_level = None
             return
-        self._was_full = False
 
         # valor segurado não dispara aviso: seria alarme sobre número falso
         if r.held or r.status == "charging":
-            self._warned = None
+            self._warned_at_level = None
             return
 
-        for level in WARN_LEVELS:
-            if r.level <= level:
-                if self._warned is None or level < self._warned:
-                    self._warned = level
-                    if level <= CRITICAL_AT:
-                        self.player.play(self.snd_critical)
-                    if self.notify:
-                        self._msg(f"{APP_NAME} — {r.level}%",
-                                  "Battery critical, charge it now."
-                                  if level <= CRITICAL_AT else "Battery low.")
-                return
-        self._warned = None
+        critical = r.level <= c.crit_at
+        low = r.level <= c.low_at
+        if not low:
+            self._warned_at_level = None
+            return
 
-    def _msg(self, title: str, body: str) -> None:
+        level_band = c.crit_at if critical else c.low_at
+        repeat = c["repeat_min"] * 60
+        due = (self._warned_at_level is None
+               or level_band < self._warned_at_level
+               or (repeat and now - self._warned_time >= repeat))
+        if not due:
+            return
+
+        self._warned_at_level = level_band
+        self._warned_time = now
+        if critical:
+            self.notify(f"{APP_NAME} — {r.level}%",
+                        "Battery critical, charge it now.", "crit")
+            self.play_sound(c["snd_crit"] if c["snd_crit_on"] else "")
+        else:
+            self.notify(f"{APP_NAME} — {r.level}%", "Battery low.", "low")
+            self.play_sound(c["snd_low"] if c["snd_low_on"] else "")
+
+    def notify(self, title: str, body: str, kind: str = "", force: bool = False) -> None:
+        c = self.cfg
+        if not force:
+            if not c["notify"]:
+                return
+            gate = {"low": "notify_low", "crit": "notify_crit",
+                    "full": "notify_full", "conn": "notify_conn"}.get(kind)
+            if gate and not c[gate]:
+                return
         r = self.reading
-        self.showMessage(title, body,
-                         icons.make_icon(self.style_name, r.level, r.status,
-                                         0.0, self.scheme, r.present), 6000)
+        icon = icons.make_icon(self.look(), r.level, r.status, r.present,
+                               "none", 0.0)
+        self.showMessage(title, body, icon, c["notify_ms"])
+
+    def play_sound(self, value: str, force: bool = False) -> None:
+        if not value and not force:
+            return
+        self.player.play(value)
+
+    # ── autostart ───────────────────────────────────────────
+    @staticmethod
+    def _unit_name() -> str | None:
+        for unit in UNITS:
+            try:
+                out = subprocess.run(["systemctl", "--user", "is-enabled", unit],
+                                     capture_output=True, text=True, timeout=4)
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if out.stdout.strip() in ("enabled", "disabled", "static",
+                                      "enabled-runtime"):
+                return unit
+        return None
+
+    def autostart_enabled(self) -> bool:
+        unit = self._unit_name()
+        if unit is None:
+            return False
+        try:
+            out = subprocess.run(["systemctl", "--user", "is-enabled", unit],
+                                 capture_output=True, text=True, timeout=4)
+            return out.stdout.strip() == "enabled"
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def set_autostart(self, on: bool) -> bool:
+        """Devolve o estado real depois de tentar mudar."""
+        unit = self._unit_name()
+        if unit is None:
+            return False
+        try:
+            subprocess.run(["systemctl", "--user",
+                            "enable" if on else "disable", unit],
+                           capture_output=True, timeout=8)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return self.autostart_enabled()
+
+    def _toggle_autostart(self, value: bool) -> None:
+        ok = self.set_autostart(value)
+        self.act_boot.setChecked(ok)
+        if ok != value:
+            self.notify(APP_NAME,
+                        "Could not change autostart — the systemd user unit is "
+                        "not installed.", force=True)
 
     # ── ações ───────────────────────────────────────────────
-    def _copy_diag(self) -> None:
-        QGuiApplication.clipboard().setText(self.monitor.diagnostics())
-        self._msg(APP_NAME, "Diagnostics copied to the clipboard.")
+    def open_preferences(self) -> None:
+        if self.dialog is not None and self.dialog.isVisible():
+            self.dialog.raise_()
+            self.dialog.activateWindow()
+            return
+        self.dialog = prefs.Preferences(self.cfg, lambda: self.reading, self)
+        self.dialog.diagnostics_requested.connect(self.copy_diagnostics)
+        self.dialog.explain_requested.connect(self.explain)
+        self.dialog.finished.connect(self._dialog_closed)
+        self.dialog.show()
 
-    def _explain(self) -> None:
+    def _dialog_closed(self) -> None:
+        self.dialog = None
+        self.refresh()
+
+    def manual_check_updates(self) -> None:
+        if not self.checker.start():
+            return
+        self.notify(APP_NAME, "Checking GitHub for a new version…", force=True)
+
+    def auto_check_updates(self) -> None:
+        if time.time() - self.cfg["update_last"] < DAY:
+            return
+        self.checker.start()
+
+    def _update_result(self, result) -> None:
+        self.cfg["update_last"] = int(time.time())
+        if not result.ok:
+            self.notify(APP_NAME, f"Update check failed: {result.error}",
+                        force=True)
+            return
+        if not result.newer:
+            self.notify(APP_NAME,
+                        f"You are on the latest version ({result.current}).",
+                        force=True)
+            return
+        if self.cfg["update_skip"] == result.latest:
+            return
+        self.pending_update = result
+        self.notify(f"{APP_NAME} — update available",
+                    f"Version {result.latest} is out. Click to see what changed.",
+                    force=True)
+        if self.dialog is not None and self.dialog.isVisible():
+            prefs.show_release(self.dialog, result)
+            self.pending_update = None
+
+    def _on_message_clicked(self) -> None:
+        if self.pending_update is not None:
+            prefs.show_release(self.dialog, self.pending_update)
+            self.pending_update = None
+        else:
+            self.open_preferences()
+
+    def copy_diagnostics(self) -> None:
+        QGuiApplication.clipboard().setText(self.monitor.diagnostics())
+        self.notify(APP_NAME, "Diagnostics copied to the clipboard.", force=True)
+
+    def explain(self) -> None:
         box = QMessageBox()
         box.setWindowTitle('Why the "~"?')
         box.setIcon(QMessageBox.Information)
@@ -316,6 +463,7 @@ class Tray(QSystemTrayIcon):
 def main() -> int:
     app = QApplication([])
     app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(__version__)
     app.setDesktopFileName("corsair-void-notifier")
     app.setQuitOnLastWindowClosed(False)
 

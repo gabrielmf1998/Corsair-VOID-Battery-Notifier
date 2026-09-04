@@ -8,10 +8,12 @@ set -euo pipefail
 
 NAME=corsair-void-battery-notifier
 BIN=corsair-void-notifier
-VERSION=1.0.0
 RELEASE=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# a versão mora num lugar só: voidtray/__init__.py
+VERSION=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$ROOT/voidtray/__init__.py")
+[ -n "$VERSION" ] || { echo "could not read __version__"; exit 1; }
 DIST="$ROOT/dist"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -24,7 +26,7 @@ mkdir -p "$DIST"
 say "packing the source tarball"
 SRCDIR="$WORK/$NAME-$VERSION"
 mkdir -p "$SRCDIR"
-cp -r "$ROOT"/{voidtray,systemd,assets,packaging,LICENSE,README.md,install.sh} "$SRCDIR/"
+cp -r "$ROOT"/{voidtray,systemd,assets,packaging,tools,LICENSE,README.md,install.sh} "$SRCDIR/"
 rm -rf "$SRCDIR/voidtray/__pycache__" "$SRCDIR/packaging/build-packages.sh"
 tar -C "$WORK" -czf "$WORK/$NAME-$VERSION.tar.gz" "$NAME-$VERSION"
 
@@ -34,7 +36,8 @@ if command -v rpmbuild >/dev/null; then
     TOP="$WORK/rpm"
     mkdir -p "$TOP"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
     cp "$WORK/$NAME-$VERSION.tar.gz" "$TOP/SOURCES/"
-    cp "$ROOT/packaging/fedora/$NAME.spec" "$TOP/SPECS/"
+    sed "s/^Version:.*/Version:        $VERSION/" \
+        "$ROOT/packaging/fedora/$NAME.spec" > "$TOP/SPECS/$NAME.spec"
     rpmbuild --define "_topdir $TOP" -bb "$TOP/SPECS/$NAME.spec" >"$WORK/rpm.log" 2>&1 || {
         tail -25 "$WORK/rpm.log"; exit 1; }
     find "$TOP/RPMS" -name '*.rpm' -exec cp {} "$DIST/" \;

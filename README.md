@@ -1,7 +1,7 @@
 # Corsair VOID Battery Notifier
 
 Tray icon that monitors the battery of **Corsair VOID wireless headsets** on Linux.
-That is all it does: no window, no internet, nothing else running in the background.
+No window in your way, no daemon of its own, no telemetry — it reads sysfs and draws.
 
 ![icon styles](assets/styles.png)
 
@@ -30,10 +30,79 @@ So this app **discards the reading while charging** and holds the last trustwort
 | on battery, settled | the real reading, which becomes the new "last good" |
 | fully charged | 100% |
 
-The `~` means *held value, not a live reading*. A menu entry explains it in place.
+The `~` means *held value, not a live reading*. A menu entry explains it in place, and a
+held value never raises a warning — an alarm about a number the app knows is wrong would
+be worse than staying quiet.
 
 State lives in `~/.local/state/void-tray/state.json`, outside `/tmp`, so it survives a
 reboot.
+
+---
+
+## What you get
+
+![preferences](assets/preferences.png)
+
+### 23 icon styles
+
+All drawn as vectors at runtime — no image files, crisp at 22px in the tray and at 128px
+in a notification. Five are Corsair themed: the sails mark, the sails on a badge, in a
+ring gauge, on a shield, and the headset with the sails stamped on the cup.
+
+`Headset` · `Headset (solid)` · `VOID — sails on cup` · `Headset with boom mic` ·
+`Corsair sails` · `Corsair badge` · `Corsair ring` · `Corsair shield` · `Battery` ·
+`Battery (upright)` · `Battery with bolt` · `Ring gauge` · `Double ring` · `Arc gauge` ·
+`Bars` · `Dots` · `Segmented ring` · `Capsule` · `Hexagon` · `Shield` · `Tank` ·
+`Number badge` · `Cell`
+
+### 26 animation effects, assigned per event
+
+The v1 animation was one hardcoded motion per style. Now the shape and the motion are
+separate things, so **every effect works with every style** — and you pick a different one
+for each event:
+
+| Event | Effects offered |
+|---|---|
+| **Charging** | Liquid rise · Liquid wave · Fill rise · Comet · Shine sweep · Scan line · Rising sparks · Lightning bolt · Electric arcs · Ripple · Orbiting dot · Pulse · Breathe · Throb · Steady glow · None |
+| **Fully charged** | Halo rings · Sparkle · Shine sweep · Pop · Checkmark · Breathe · Steady glow · Pulse · Comet · Ripple · None |
+| **Low battery** | Breathe · Pulse · Blink · Heartbeat flash · Throb · Shake · Halo rings · Alert badge · Draining · Steady glow · None |
+| **Critical battery** | Heartbeat flash · Blink · Strobe · Shake · Alert badge · Pulse · Breathe · Halo rings · Draining · Throb · None |
+| **Normal (idle)** | None · Breathe · Steady glow · Pulse · Shine sweep · Comet · Orbiting dot |
+
+Charging fills the icon the honest way: the **real level stays solid** underneath and the
+rising wave on top is drawn translucent, so the animation never pretends the battery is
+fuller than it is. Ring-shaped styles fill by angle, filled shapes fill like liquid, with
+a wave surface you can see.
+
+The animation timer **only runs when there is something to animate**, and the rendered
+frames are cached: after one loop the animation costs about **0.5% of one core** at 30 fps.
+
+### 17 colour schemes
+
+Level based (green / amber / red, following *your* thresholds), a smooth spectrum,
+monochrome, thirteen fixed accents, and **any colour you pick** from a colour dialog.
+
+### Everything else you can set
+
+| | |
+|---|---|
+| Thresholds | low %, critical %, what counts as "fully charged", repeat interval |
+| Notifications | per event, plus how long they stay on screen, plus a test button |
+| Sounds | per event — critical, low, full, charger plugged in, headset connected, headset disconnected |
+| Sound source | anything in the sound themes installed on the machine, **or any audio file you point at**, with a volume slider and a play button per row |
+| Animation | effect per event, speed, frame rate (12–60), how long the full-charge animation lasts |
+| Icon | style, colour, glow strength, line weight, percentage shown inside the icon |
+| General | polling interval, start at login, update checking |
+
+Every control applies **immediately**, with a live preview of the icon at the three sizes
+a tray actually asks for. There is no OK button to forget to press.
+
+### Update check
+
+**Preferences → General → Check for updates now**, or the same entry in the tray menu. It
+asks the GitHub releases API what the latest tag is, compares it with the running version
+and, if there is a newer one, shows the release notes with a button to open the download
+page. There is an optional once-a-day check, **shipped turned off**.
 
 ---
 
@@ -77,7 +146,8 @@ cat /sys/class/power_supply/corsair-void-*-battery/{capacity,status}
 ```
 
 If `/sys/class/power_supply/corsair-void-*-battery` does not exist, this app has nothing to
-read — the problem is the driver or the headset, not the app.
+read — the problem is the driver or the headset, not the app. **Copy diagnostics** in the
+menu puts exactly that, plus what the app is showing and why, on your clipboard.
 
 ---
 
@@ -100,14 +170,14 @@ No compiler, no build step, no daemon of its own.
 ### Fedora / Fedora KDE, Nobara, and other RPM distros
 
 ```bash
-sudo dnf install ./corsair-void-battery-notifier-1.0.0-1.fc46.noarch.rpm
+sudo dnf install ./corsair-void-battery-notifier-2.0.0-1.fc46.noarch.rpm
 systemctl --user enable --now corsair-void-notifier
 ```
 
 ### Arch, CachyOS, EndeavourOS, Manjaro
 
 ```bash
-sudo pacman -U ./corsair-void-battery-notifier-1.0.0-1-any.pkg.tar.zst
+sudo pacman -U ./corsair-void-battery-notifier-2.0.0-1-any.pkg.tar.zst
 systemctl --user enable --now corsair-void-notifier
 ```
 
@@ -126,7 +196,9 @@ cd packaging/arch && makepkg -si
 
 Packages are **not** auto-enabled on install: this is a per-user tray app, so you decide
 which user runs it. That is the `systemctl --user enable --now` line above, or the
-**Start at login** toggle in the menu.
+**Start at login** toggle in the menu and in Preferences.
+
+Upgrading from 1.0 keeps your settings — the renamed keys are migrated on first start.
 
 ### Building the packages
 
@@ -134,51 +206,25 @@ which user runs it. That is the `systemctl --user enable --now` line above, or t
 ./packaging/build-packages.sh     # writes dist/*.rpm and dist/*.pkg.tar.zst
 ```
 
-Needs `rpmbuild` for the RPM. The Arch package is assembled with `bsdtar` + `zstd` so it
-can be produced on a non-Arch machine; the `PKGBUILD` stays the canonical recipe.
-
----
-
-## What you get
-
-**Nine icon styles**, all drawn as vectors at runtime — no image files, crisp at 22px in
-the tray and at 128px in a notification. Four are Corsair themed: the sails mark, the sails
-on a badge, the sails in a ring gauge, and the headset with the sails stamped on the cup.
-
-**Nine colour schemes**: level based (green above 50%, amber 20–50, red below 20),
-monochrome, and seven fixed accents. Below 20% the icon pulses in any scheme, so urgency
-survives your colour choice.
-
-**A charging animation per style**, not one generic bolt over everything:
-
-| Style | While charging |
-|---|---|
-| Headset, VOID | an energy pulse runs along the headband |
-| Corsair sails | a band of light sweeps up through the sails |
-| Badges | the badge fills in a loop behind the mark |
-| Rings | a bright segment orbits the arc |
-| Battery | fill sweep with a pulsing bolt |
-| Bars | segments above the level light in sequence |
-
-The animation timer only runs while charging or below 20% on battery. Otherwise it is
-stopped — no CPU spent redrawing an unchanged frame.
-
-**Warnings** at 20%, 10% and 5%, once per threshold, plus connect and disconnect.
-**Sounds** on critical battery and on full charge, picked from the sound themes already
-installed. Nothing fires over a held value — that would be an alarm about a number the app
-knows is fake.
+The version comes from `voidtray/__init__.py`, so it is never out of sync. Needs
+`rpmbuild` for the RPM; the Arch package is assembled with `bsdtar` + `zstd` so it can be
+produced on a non-Arch machine, and the `PKGBUILD` stays the canonical recipe.
 
 ---
 
 ## Privacy and footprint
 
-The bundled systemd user unit runs the app with **`PrivateNetwork=yes`**: the process has
-no network stack at all. Not a promise in a README — the kernel enforces it. Audio still
-works, because PipeWire is reached over a unix socket, which network isolation does not
-touch.
+The app reads `/sys/class/power_supply/corsair-void-*-battery` every 8 seconds by default
+and draws. It has no config server, no analytics, and no background helper.
 
-Polling is every 8 seconds, since the driver updates slowly. Idle cost is one `read()` of a
-sysfs file per tick.
+**One thing talks to the network**: the update check, against `api.github.com`, and only
+when you press the button or turn on the once-a-day check — which ships **off**. Nothing
+else in the app opens a socket. Until 1.0 the bundled systemd unit enforced that with
+`PrivateNetwork=yes`; the line is still in the unit file, commented, with a note — put it
+back and the rest of the app carries on working, the update button just reports that it
+could not reach GitHub.
+
+Sounds go out through PipeWire over a unix socket, which network isolation does not touch.
 
 ---
 
@@ -187,13 +233,31 @@ sysfs file per tick.
 ```
 voidtray/
 ├── battery.py   sysfs reading + the held-value policy
-├── icons.py     the nine drawings and their charging animations
+├── shapes.py    the 23 icon geometries (cached, colour-free)
+├── effects.py   the 26 animation effects, shape agnostic
+├── icons.py     renderer: shape + effect + colour -> QIcon
 ├── sounds.py    catalogue of system sounds + playback
+├── config.py    every setting, its default and its range
+├── prefs.py     the preferences window, with live previews
+├── updates.py   the GitHub release check (the only network code)
 └── app.py       the tray, the menu, the alerts
+tools/           contact sheets and screenshots, all rendered offscreen
 packaging/
 ├── fedora/      RPM spec
 ├── arch/        PKGBUILD
 └── build-packages.sh
+```
+
+A shape only describes geometry — a fillable silhouette, an optional centreline and which
+way it fills. An effect only manipulates the drawing context. That is the whole reason
+23 × 26 combinations exist without 598 special cases.
+
+Regenerating the images in this README:
+
+```bash
+python3 tools/make_assets.py            # app icons + assets/styles.png
+python3 tools/make_screenshot.py icon   # assets/preferences.png
+python3 tools/fx_strip.py /tmp/fx.png charging ring 62   # one effect per row
 ```
 
 ---

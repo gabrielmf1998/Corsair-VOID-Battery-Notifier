@@ -1,471 +1,350 @@
 """
-Ícones desenhados em runtime com QPainter.
+Renderização dos ícones.
 
-Tudo é vetor num espaço normalizado de 100x100, escalado para o tamanho pedido.
-Assim o ícone fica nítido em 22px na bandeja e continua nítido em 128px na
-notificação, sem carregar nenhum arquivo de imagem.
+Junta forma (shapes.py) + efeito (effects.py) + cor, tudo em QPainter num
+espaço 100x100 escalado para o tamanho pedido. Nenhum arquivo de imagem é
+carregado: o mesmo desenho serve pra bandeja em 22px e pra notificação em 128px.
 
-Cada estilo tem a SUA animação de carga — o raio genérico por cima de tudo
-ficava preguiçoso.
+Ordem de um quadro:
+    1. geometria (cacheada)      4. traço apagado + moldura
+    2. efeito pre()              5. preenchimento (líquido ou progressivo)
+    3. glow + transformação      6. detalhes + efeito post()
 """
 
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPen,
-                           QPixmap)
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
-# tamanhos gerados no QIcon; a bandeja escolhe o que precisa
+from . import effects, shapes
+from .effects import Ctx
+from .shapes import STYLES  # noqa: F401  (reexportado: o menu importa daqui)
+
+# tamanhos gerados; menos deles enquanto anima, pra não encher o D-Bus
 SIZES = (22, 32, 48, 64, 128)
+ANIM_SIZES = (22, 32, 48)
 
-# chave -> rótulo no menu (em inglês, como o resto da interface)
-STYLES = {
-    "headset":       "Headset",
-    "void":          "VOID (sails on cup)",
-    "corsair":       "Corsair sails",
-    "corsair_badge": "Corsair badge",
-    "corsair_ring":  "Corsair ring",
-    "battery":       "Battery",
-    "ring":          "Ring",
-    "bars":          "Bars",
-    "badge":         "Number badge",
-}
-
-# chave -> (rótulo, tipo, cor)   tipo: level | mono | fixed
-SCHEMES = {
-    "level":   ("Level (green / amber / red)", "level", None),
-    "mono":    ("Monochrome", "mono", "#e6e6ea"),
-    "corsair": ("Corsair yellow", "fixed", "#ffd200"),
-    "cyan":    ("Cyan", "fixed", "#22d3ee"),
-    "violet":  ("Violet", "fixed", "#a45cff"),
-    "magenta": ("Magenta", "fixed", "#ff5ecb"),
-    "amber":   ("Amber", "fixed", "#ffb020"),
-    "green":   ("Green", "fixed", "#3ddc84"),
-    "white":   ("White", "fixed", "#ffffff"),
+# chave -> (rótulo, tipo, cor)   tipo: level | spectrum | mono | fixed | custom
+SCHEMES: dict[str, tuple[str, str, str | None]] = {
+    "level":    ("Level — green / amber / red", "level", None),
+    "spectrum": ("Level — smooth spectrum", "spectrum", None),
+    "mono":     ("Monochrome", "mono", "#e8e8ee"),
+    "corsair":  ("Corsair yellow", "fixed", "#ffd200"),
+    "cyan":     ("Cyan", "fixed", "#22d3ee"),
+    "teal":     ("Teal", "fixed", "#2dd4bf"),
+    "violet":   ("Violet", "fixed", "#a45cff"),
+    "indigo":   ("Indigo", "fixed", "#7c8cff"),
+    "magenta":  ("Magenta", "fixed", "#ff5ecb"),
+    "rose":     ("Rose", "fixed", "#ff6b81"),
+    "red":      ("Red", "fixed", "#ff453a"),
+    "orange":   ("Orange", "fixed", "#ff8c42"),
+    "amber":    ("Amber", "fixed", "#ffb020"),
+    "lime":     ("Lime", "fixed", "#a3e635"),
+    "green":    ("Green", "fixed", "#3ddc84"),
+    "white":    ("White", "fixed", "#ffffff"),
+    "custom":   ("Custom colour…", "custom", None),
 }
 
 C_HIGH = QColor("#3ddc84")
 C_MID = QColor("#ffb020")
 C_LOW = QColor("#ff453a")
-C_DIM = QColor(255, 255, 255, 58)
-C_SHADOW = QColor(0, 0, 0, 150)
+C_TRACK = QColor(146, 148, 158, 108)      # traço apagado, legível em tema claro e escuro
+C_OFF = QColor(150, 152, 162, 130)        # headset ausente
 
 
-def scheme_color(scheme: str, level: int) -> QColor:
-    label, kind, fixed = SCHEMES.get(scheme, SCHEMES["level"])
+class Look:
+    """Aparência escolhida pelo usuário, sem depender do QSettings."""
+
+    __slots__ = ("style", "scheme", "custom", "glow", "weight", "show_number",
+                 "low_at", "crit_at")
+
+    def __init__(self, style="headset", scheme="level", custom="#ffd200",
+                 glow=55, weight="normal", show_number=True,
+                 low_at=20, crit_at=10):
+        self.style = style if style in shapes.STYLES else "headset"
+        self.scheme = scheme if scheme in SCHEMES else "level"
+        self.custom = custom
+        self.glow = max(0, min(100, int(glow)))
+        self.weight = weight if weight in shapes.WEIGHTS else "normal"
+        self.show_number = show_number
+        self.low_at = low_at
+        self.crit_at = crit_at
+
+    def key(self) -> tuple:
+        return (self.style, self.scheme, self.custom, self.glow, self.weight,
+                self.show_number, self.low_at, self.crit_at)
+
+
+def track_color(color: QColor) -> QColor:
+    """Pista apagada, puxando um pouco para a cor do nível.
+
+    Neutra demais e o ícone em 5% lê como desligado; saturada demais e o
+    "vazio" some. 35% da cor sobre o cinza resolve os dois."""
+    out = _mix(QColor(146, 148, 158), color, 0.35)
+    out.setAlpha(112)
+    return out
+
+
+def _mix(a: QColor, b: QColor, t: float) -> QColor:
+    t = max(0.0, min(1.0, t))
+    return QColor(int(a.red() + (b.red() - a.red()) * t),
+                  int(a.green() + (b.green() - a.green()) * t),
+                  int(a.blue() + (b.blue() - a.blue()) * t))
+
+
+def scheme_color(look: Look, level: int) -> QColor:
+    label, kind, fixed = SCHEMES.get(look.scheme, SCHEMES["level"])
     if kind == "level":
-        if level < 20:
+        if level < look.crit_at:
             return QColor(C_LOW)
-        if level < 50:
+        if level < look.low_at:
             return QColor(C_MID)
         return QColor(C_HIGH)
+    if kind == "spectrum":
+        # vermelho -> âmbar -> verde, contínuo
+        t = max(0.0, min(1.0, level / 85.0))
+        return _mix(C_LOW, C_MID, t / 0.5) if t < 0.5 \
+            else _mix(C_MID, C_HIGH, (t - 0.5) / 0.5)
+    if kind == "custom":
+        c = QColor(look.custom)
+        return c if c.isValid() else QColor("#ffd200")
     return QColor(fixed)
 
 
-# ── utilidades ──────────────────────────────────────────────
+# ── região de preenchimento ─────────────────────────────────
 
-def _clip_fill(p: QPainter, frac: float) -> None:
-    """Restringe o desenho à fatia de baixo, proporcional a `frac`."""
+def surface_path(frac: float, axis: str,
+                 wave: tuple[float, float] | None) -> QPainterPath:
+    """Só a linha da superfície do líquido (usada pro brilho da borda)."""
     frac = max(0.0, min(1.0, frac))
-    p.setClipRect(QRectF(0, 100 - 100 * frac, 100, 100 * frac))
+    path = QPainterPath()
+    amp, ph = wave if wave else (0.0, 0.0)
+    if axis == "v":
+        base = 100 - 100 * frac
+        for i in range(0, 29):
+            x = -6 + i * (112 / 28)
+            # duas senoides sobrepostas: uma só fica com cara de gráfico
+            y = (base
+                 + amp * math.sin((x / 100 * 2.1 + ph) * 2 * math.pi)
+                 + amp * 0.45 * math.sin((x / 100 * 3.7 - ph * 1.7) * 2 * math.pi))
+            path.lineTo(x, y) if i else path.moveTo(x, y)
+    else:
+        base = 100 * frac
+        for i in range(0, 29):
+            y = -6 + i * (112 / 28)
+            x = (base
+                 + amp * math.sin((y / 100 * 2.1 + ph) * 2 * math.pi)
+                 + amp * 0.45 * math.sin((y / 100 * 3.7 - ph * 1.7) * 2 * math.pi))
+            path.lineTo(x, y) if i else path.moveTo(x, y)
+    return path
 
 
-def _pulse(phase: float, lo: float = 0.45) -> float:
-    """0..1 oscilando suavemente."""
-    return lo + (1 - lo) * (0.5 + 0.5 * math.cos(phase * 2 * math.pi))
+def fill_region(frac: float, axis: str,
+                wave: tuple[float, float] | None) -> QPainterPath:
+    """Área preenchida; com `wave` a superfície vira onda de líquido."""
+    frac = max(0.0, min(1.0, frac))
+    if wave is None:
+        path = QPainterPath()
+        if axis == "h":
+            path.addRect(QRectF(-6, -6, 6 + 106 * frac, 112))
+        else:
+            path.addRect(QRectF(-6, 100 - 106 * frac, 112, 112))
+        return path
 
-
-def _lighter(c: QColor, amount: int = 160) -> QColor:
-    return QColor(c).lighter(amount)
-
-
-def _sails() -> tuple[QPainterPath, QPainterPath]:
-    """Velas estilizadas, inspiradas na marca da Corsair."""
-    right = QPainterPath(QPointF(52, 8))
-    right.quadTo(96, 44, 74, 92)
-    right.lineTo(52, 92)
-    right.closeSubpath()
-
-    left = QPainterPath(QPointF(44, 22))
-    left.quadTo(10, 52, 26, 92)
-    left.lineTo(44, 92)
-    left.closeSubpath()
-    return left, right
-
-
-def _scan_band(p: QPainter, path: QPainterPath, color: QColor, phase: float) -> None:
-    """Faixa de luz varrendo a forma de baixo pra cima (animação de carga)."""
-    y = 100 - phase * 130 + 15
-    p.save()
-    p.setClipPath(path)
-    p.setClipRect(QRectF(0, y - 16, 100, 32), Qt.IntersectClip)
-    c = _lighter(color, 190)
-    c.setAlpha(190)
-    p.setPen(Qt.NoPen)
-    p.setBrush(c)
-    p.drawRect(QRectF(0, y - 16, 100, 32))
-    p.restore()
-
-
-def _arc_chase(p: QPainter, rect: QRectF, color: QColor, phase: float,
-               width: float) -> None:
-    """Segmento brilhante orbitando o anel."""
-    start = int((225 - phase * 360) * 16)
-    p.setPen(QPen(_lighter(color, 190), width, Qt.SolidLine, Qt.RoundCap))
-    p.drawArc(rect, start, -55 * 16)
-
-
-def _bolt_path() -> QPainterPath:
-    pts = [(56, 30), (38, 56), (49, 56), (44, 74), (62, 47), (51, 47), (56, 30)]
-    path = QPainterPath(QPointF(*pts[0]))
-    for pt in pts[1:]:
-        path.lineTo(QPointF(*pt))
+    path = surface_path(frac, axis, wave)
+    if axis == "v":
+        path.lineTo(106, 112)
+        path.lineTo(-6, 112)
+    else:
+        path.lineTo(-6, 106)
+        path.lineTo(-6, -6)
     path.closeSubpath()
     return path
 
 
-def _draw_bolt(p: QPainter, alpha: float, scale: float = 1.0) -> None:
-    c = QColor("#ffffff")
-    c.setAlphaF(max(0.0, min(1.0, alpha)))
-    p.save()
-    p.setClipping(False)
-    if scale != 1.0:
-        p.translate(50, 50)
-        p.scale(scale, scale)
-        p.translate(-50, -50)
-    p.setPen(QPen(C_SHADOW, 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    p.drawPath(_bolt_path())
+def _progress_path(route: QPainterPath, frac: float, width: float) -> QPainterPath:
+    """Traço colorido acompanhando a rota até `frac` (medidor angular)."""
+    if frac <= 0.004:
+        return QPainterPath()
+    seg = effects._sub_route(route, 0.0, min(1.0, frac), 40)
+    st = shapes.QPainterPathStroker()
+    st.setWidth(width)
+    st.setCapStyle(Qt.RoundCap)
+    st.setJoinStyle(Qt.RoundJoin)
+    return st.createStroke(seg)
+
+
+# ── desenho ─────────────────────────────────────────────────
+
+def _paint_absent(p: QPainter, look: Look) -> None:
+    """Mesma silhueta do estilo escolhido, apagada e cortada."""
+    geom = shapes.geometry(look.style, look.weight)
     p.setPen(Qt.NoPen)
-    p.setBrush(c)
-    p.drawPath(_bolt_path())
-    p.restore()
-
-
-# ── estilos ─────────────────────────────────────────────────
-
-def _headband(p: QPainter, color: QColor, frac: float, charging: bool,
-              phase: float) -> QRectF:
-    band_rect = QRectF(16, 12, 68, 68)
-    band = QPainterPath()
-    band.moveTo(16, 62)
-    band.arcTo(band_rect, 180, -180)
-
-    p.setBrush(Qt.NoBrush)
-    p.setPen(QPen(C_DIM, 9, Qt.SolidLine, Qt.RoundCap))
-    p.drawPath(band)
-    p.save()
-    _clip_fill(p, frac)
-    p.setPen(QPen(color, 9, Qt.SolidLine, Qt.RoundCap))
-    p.drawPath(band)
-    p.restore()
-
-    if charging:
-        # pulso de energia correndo pela haste
-        p.setPen(QPen(_lighter(color, 200), 9, Qt.SolidLine, Qt.RoundCap))
-        p.drawArc(band_rect, int((180 - phase * 180) * 16), -34 * 16)
-    return band_rect
-
-
-def _cups(p: QPainter, color: QColor, frac: float) -> tuple[QRectF, QRectF]:
-    left, right = QRectF(8, 52, 22, 38), QRectF(70, 52, 22, 38)
-    path = QPainterPath()
-    path.addRoundedRect(left, 8, 8)
-    path.addRoundedRect(right, 8, 8)
-    p.setBrush(Qt.NoBrush)
-    p.setPen(QPen(C_DIM, 6))
-    p.drawPath(path)
-    p.save()
-    _clip_fill(p, frac)
-    p.setPen(Qt.NoPen)
-    p.setBrush(color)
-    p.drawPath(path)
-    p.restore()
-    return left, right
-
-
-def _paint_headset(p: QPainter, frac, color, charging, phase) -> None:
-    _headband(p, color, frac, charging, phase)
-    _cups(p, color, frac)
-    if charging:
-        _draw_bolt(p, _pulse(phase), 0.78)
-
-
-def _paint_void(p: QPainter, frac, color, charging, phase) -> None:
-    """Headset com as velas da Corsair estampadas na concha."""
-    _headband(p, color, frac, charging, phase)
-    left, right = QRectF(6, 50, 26, 42), QRectF(68, 50, 26, 42)
-    path = QPainterPath()
-    path.addRoundedRect(left, 9, 9)
-    path.addRoundedRect(right, 9, 9)
-    p.setPen(QPen(C_DIM, 6))
-    p.setBrush(Qt.NoBrush)
-    p.drawPath(path)
-    p.save()
-    _clip_fill(p, frac)
-    p.setPen(Qt.NoPen)
-    p.setBrush(color)
-    p.drawPath(path)
-    p.restore()
-
-    # velas miniatura na concha direita
-    p.save()
-    p.translate(right.center().x(), right.center().y())
-    p.scale(0.22, 0.22)
-    p.translate(-50, -55)
-    sl, sr = _sails()
-    p.setPen(Qt.NoPen)
-    mark = QColor("#0d0d10") if frac > 0.45 else QColor(color)
-    if charging:
-        mark = _lighter(color, int(120 + 90 * _pulse(phase)))
-    p.setBrush(mark)
-    p.drawPath(sl)
-    p.drawPath(sr)
-    p.restore()
-
-
-def _paint_corsair(p: QPainter, frac, color, charging, phase) -> None:
-    left, right = _sails()
-    for path in (left, right):
-        p.setPen(QPen(C_DIM, 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(path)
-    p.save()
-    _clip_fill(p, frac)
-    p.setPen(Qt.NoPen)
-    p.setBrush(color)
-    p.drawPath(left)
-    p.drawPath(right)
-    p.restore()
-    if charging:
-        # vento nas velas: faixa de luz subindo
-        for path in (left, right):
-            _scan_band(p, path, color, phase)
-
-
-def _paint_corsair_badge(p: QPainter, frac, color, charging, phase) -> None:
-    badge = QRectF(8, 8, 84, 84)
-    p.setPen(QPen(C_DIM, 6))
-    p.setBrush(Qt.NoBrush)
-    p.drawRoundedRect(badge, 20, 20)
-
-    fill_frac = frac + (1 - frac) * phase if charging else frac
-    p.save()
-    p.setClipRect(QRectF(0, 100 - 100 * min(1.0, fill_frac), 100, 100))
-    p.setPen(Qt.NoPen)
-    p.setBrush(color)
-    p.drawRoundedRect(badge, 20, 20)
-    p.restore()
-
-    p.save()
-    p.translate(50, 52)
-    p.scale(0.62, 0.62)
-    p.translate(-50, -50)
-    sl, sr = _sails()
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor("#0d0d10") if fill_frac > 0.5 else color)
-    p.drawPath(sl)
-    p.drawPath(sr)
-    p.restore()
-
-
-def _paint_corsair_ring(p: QPainter, frac, color, charging, phase) -> None:
-    rect = QRectF(9, 9, 82, 82)
-    start, span = 225 * 16, -270 * 16
-    p.setBrush(Qt.NoBrush)
-    p.setPen(QPen(C_DIM, 9, Qt.SolidLine, Qt.RoundCap))
-    p.drawArc(rect, start, span)
-    if frac > 0.005:
-        p.setPen(QPen(color, 9, Qt.SolidLine, Qt.RoundCap))
-        p.drawArc(rect, start, int(span * frac))
-    if charging:
-        _arc_chase(p, rect, color, phase, 9)
-
-    p.save()
-    p.translate(50, 54)
-    p.scale(0.5, 0.5)
-    p.translate(-50, -50)
-    sl, sr = _sails()
-    p.setPen(Qt.NoPen)
-    p.setBrush(color if not charging else _lighter(color, int(110 + 80 * _pulse(phase))))
-    p.drawPath(sl)
-    p.drawPath(sr)
-    p.restore()
-
-
-def _paint_battery(p: QPainter, frac, color, charging, phase) -> None:
-    body = QRectF(10, 30, 72, 40)
-    p.setPen(QPen(C_DIM, 7, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
-    p.setBrush(Qt.NoBrush)
-    p.drawRoundedRect(body, 7, 7)
-    p.setPen(Qt.NoPen)
-    p.setBrush(C_DIM)
-    p.drawRoundedRect(QRectF(83, 41, 8, 18), 3, 3)
-
-    inner = QRectF(17, 37, 58, 26)
-    f = frac + (1 - frac) * phase if charging else frac
-    p.setBrush(color)
-    p.drawRoundedRect(
-        QRectF(inner.x(), inner.y(), max(2.0, inner.width() * min(1.0, f)),
-               inner.height()), 3, 3)
-    if charging:
-        _draw_bolt(p, _pulse(phase), 0.72)
-
-
-def _paint_ring(p: QPainter, frac, color, level, charging, phase,
-                show_text: bool) -> None:
-    rect = QRectF(14, 14, 72, 72)
-    start, span = 225 * 16, -270 * 16
-    p.setBrush(Qt.NoBrush)
-    p.setPen(QPen(C_DIM, 11, Qt.SolidLine, Qt.RoundCap))
-    p.drawArc(rect, start, span)
-    if frac > 0.005:
-        p.setPen(QPen(color, 11, Qt.SolidLine, Qt.RoundCap))
-        p.drawArc(rect, start, int(span * frac))
-    if charging:
-        _arc_chase(p, rect, color, phase, 11)
-
-    if show_text:
-        f = QFont()
-        f.setPixelSize(34)
-        f.setBold(True)
-        p.setFont(f)
-        p.setPen(QPen(color))
-        p.drawText(QRectF(14, 30, 72, 44), Qt.AlignCenter, str(level))
+    p.setBrush(C_OFF)
+    if geom.custom is not None:
+        geom.custom(p, 0, C_OFF, C_OFF, 0.0, 64)
     else:
-        p.setPen(Qt.NoPen)
-        p.setBrush(color)
-        p.drawEllipse(QPointF(50, 50), 9, 9)
+        p.drawPath(geom.body)
+        for _, part in geom.parts:
+            p.drawPath(part)
+    # corte diagonal: um vão escuro e a barra por cima
+    p.setPen(QPen(QColor(0, 0, 0, 190), 15, Qt.SolidLine, Qt.RoundCap))
+    p.drawLine(QPointF(20, 20), QPointF(80, 80))
+    p.setPen(QPen(QColor(225, 226, 235, 220), 7, Qt.SolidLine, Qt.RoundCap))
+    p.drawLine(QPointF(22, 22), QPointF(78, 78))
 
 
-def _paint_bars(p: QPainter, frac, color, charging, phase) -> None:
-    n = 5
-    lit = frac * n
-    # carregando: as barras acima do nível acendem em sequência, em laço
-    sweep = phase * (n + 0.6)
-    p.setPen(Qt.NoPen)
-    for i in range(n):
-        h = 24 + i * 14
-        rect = QRectF(11 + i * 17, 92 - h, 12, h)
-        on = lit >= i + 0.55
-        partial = (not on) and (lit > i)
-
-        p.setBrush(color if on else C_DIM)
-        p.drawRoundedRect(rect, 3, 3)
-        if partial:
-            frag = rect.height() * (lit - i)
-            p.setBrush(color)
-            p.drawRoundedRect(
-                QRectF(rect.x(), rect.bottom() - frag, rect.width(), frag), 3, 3)
-        if charging and not on and sweep > i:
-            c = _lighter(color, 170)
-            c.setAlphaF(max(0.0, min(1.0, 1.0 - (sweep - i) * 0.8)))
-            p.setBrush(c)
-            p.drawRoundedRect(rect, 3, 3)
-
-
-def _paint_badge(p: QPainter, frac, color, level, charging, phase,
-                 size: int) -> None:
-    """Número dentro de um selo que enche — bem melhor que o número solto."""
-    badge = QRectF(6, 20, 88, 60)
-    p.setPen(QPen(C_DIM, 6))
-    p.setBrush(Qt.NoBrush)
-    p.drawRoundedRect(badge, 16, 16)
-
-    f = frac + (1 - frac) * phase if charging else frac
-    f = min(1.0, f)
-    p.save()
-    p.setClipRect(QRectF(0, badge.bottom() - badge.height() * f, 100,
-                         badge.height() * f + 1))
-    p.setPen(Qt.NoPen)
-    p.setBrush(color)
-    p.drawRoundedRect(badge, 16, 16)
-    p.restore()
-
-    txt = str(level) if level < 100 else "99+"
-    font = QFont()
-    font.setPixelSize(46 if len(txt) < 3 else 34)
-    font.setBold(True)
-    p.setFont(font)
-    # número vazado quando o selo está cheio, cor do nível quando vazio
-    p.setPen(QPen(QColor("#0d0d10") if f > 0.55 else color))
-    p.drawText(badge, Qt.AlignCenter, txt)
-
-    # sublinhado fino marcando o nível real mesmo durante a animação
-    p.setPen(Qt.NoPen)
-    p.setBrush(C_DIM)
-    p.drawRoundedRect(QRectF(10, 86, 80, 6), 3, 3)
-    p.setBrush(color)
-    p.drawRoundedRect(QRectF(10, 86, max(4.0, 80 * frac), 6), 3, 3)
-
-
-def _paint_absent(p: QPainter) -> None:
-    c = QColor("#e6e6ea")
-    c.setAlpha(90)
-    p.setPen(QPen(c, 8, Qt.SolidLine, Qt.RoundCap))
-    p.setBrush(Qt.NoBrush)
-    p.drawEllipse(QRectF(14, 14, 72, 72))
-    p.drawLine(QPointF(29, 29), QPointF(71, 71))
-
-
-# ── composição ──────────────────────────────────────────────
-
-def _render(size: int, style: str, level: int, status: str, phase: float,
-            scheme: str, present: bool) -> QPixmap:
+def render(size: int, look: Look, level: int, status: str, present: bool,
+           effect: str = "none", phase: float = 0.0) -> QPixmap:
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing, True)
     p.setRenderHint(QPainter.TextAntialiasing, True)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+    # 100x100 com uma folga de 3% pro glow e pro halo não serem cortados
     p.scale(size / 100.0, size / 100.0)
+    p.translate(2.0, 2.0)
+    p.scale(0.96, 0.96)
 
     if not present:
-        _paint_absent(p)
+        _paint_absent(p, look)
         p.end()
         return pm
 
-    color = scheme_color(scheme, level)
-    frac = level / 100.0
-    charging = status == "charging"
+    geom = shapes.geometry(look.style, look.weight)
+    color = scheme_color(look, level)
 
-    # bateria baixa descarregando pulsa, em qualquer esquema de cor
-    if not charging and level < 20 and status in ("discharging", "settling"):
-        color.setAlphaF(_pulse(phase, 0.5))
+    ctx = Ctx(level=level, status=status, present=present, phase=phase % 1.0,
+              size=size, color=color, dim=track_color(color),
+              fill=level / 100.0, real_fill=level / 100.0,
+              glow=look.glow / 100.0 * 0.55,
+              body=geom.body, route=geom.route, axis=geom.axis,
+              show_number=look.show_number)
 
-    if style == "headset":
-        _paint_headset(p, frac, color, charging, phase)
-    elif style == "void":
-        _paint_void(p, frac, color, charging, phase)
-    elif style == "corsair":
-        _paint_corsair(p, frac, color, charging, phase)
-    elif style == "corsair_badge":
-        _paint_corsair_badge(p, frac, color, charging, phase)
-    elif style == "corsair_ring":
-        _paint_corsair_ring(p, frac, color, charging, phase)
-    elif style == "battery":
-        _paint_battery(p, frac, color, charging, phase)
-    elif style == "ring":
-        _paint_ring(p, frac, color, level, charging, phase,
-                    size >= 32 and not charging)
-    elif style == "bars":
-        _paint_bars(p, frac, color, charging, phase)
+    fx = effects.get(effect)
+    if fx.pre is not None:
+        fx.pre(ctx)
+
+    p.setOpacity(max(0.0, min(1.0, ctx.alpha)))
+    if ctx.scale != 1.0 or ctx.dx or ctx.dy:
+        p.translate(50, 50)
+        p.scale(ctx.scale, ctx.scale)
+        p.translate(-50 + ctx.dx, -50 + ctx.dy)
+
+    # glow externo: só a partir de 32px, senão vira borrão na bandeja
+    if look.glow > 0 and size >= 32:
+        strength = ctx.glow * (0.55 + look.glow / 100.0 * 0.75)
+        effects.paint_glow(p, geom.body, ctx.color, strength,
+                           6.0 + look.glow / 100.0 * 5.0)
+
+    p.setPen(Qt.NoPen)
+
+    # moldura (casca da pilha, aro externo…) sempre apagada
+    for kind, part in geom.parts:
+        p.setBrush(ctx.dim if kind != "frame_dim"
+                   else QColor(146, 148, 158, 70))
+        p.drawPath(part)
+
+    if geom.custom is not None:
+        geom.custom(p, level, ctx.color, ctx.dim, ctx.fill, size)
     else:
-        _paint_badge(p, frac, color, level, charging, phase, size)
+        p.setBrush(ctx.dim)
+        p.drawPath(geom.body)
+
+        use_progress = geom.prefer == "progress" and geom.route is not None
+        if use_progress:
+            solid = _progress_path(geom.route, ctx.fill, geom.stroke_w)
+            if not solid.isEmpty():
+                p.setBrush(ctx.color)
+                p.drawPath(solid.intersected(geom.body))
+            if ctx.ghost is not None:
+                gfrac, galpha = ctx.ghost
+                gp = _progress_path(geom.route, gfrac, geom.stroke_w)
+                if not gp.isEmpty():
+                    gp = gp.subtracted(solid).intersected(geom.body)
+                    c = QColor(ctx.color)
+                    c.setAlphaF(galpha)
+                    p.setBrush(c)
+                    p.drawPath(gp)
+                    # cabeça brilhante na ponta do que está enchendo
+                    head = geom.route.pointAtPercent(max(0.0, min(1.0, gfrac)))
+                    hot = effects.lighter(ctx.color, 200)
+                    hot.setAlphaF(min(1.0, galpha + 0.3))
+                    p.setBrush(hot)
+                    p.drawEllipse(head, geom.stroke_w * 0.34, geom.stroke_w * 0.34)
+        else:
+            region = fill_region(ctx.fill, geom.axis, ctx.wave)
+            if ctx.ghost is not None:
+                gfrac, galpha = ctx.ghost
+                gregion = fill_region(gfrac, geom.axis, ctx.wave).subtracted(region)
+                c = QColor(ctx.color)
+                c.setAlphaF(galpha)
+                p.save()
+                p.setClipPath(gregion)
+                p.setBrush(c)
+                p.drawPath(geom.body)
+                p.restore()
+                # linha de superfície: é ela que dá a sensação de líquido
+                p.save()
+                p.setClipPath(geom.body)
+                hot = effects.lighter(ctx.color, 210)
+                hot.setAlphaF(min(1.0, galpha + 0.35))
+                p.setPen(QPen(hot, 3.0, Qt.SolidLine, Qt.RoundCap))
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(surface_path(gfrac, geom.axis, ctx.wave))
+                p.restore()
+                p.setPen(Qt.NoPen)
+            p.save()
+            p.setClipPath(region)
+            p.setBrush(ctx.color)
+            p.drawPath(geom.body)
+            p.restore()
+            if ctx.wave is not None and ctx.fill > 0.02:
+                p.save()
+                p.setClipPath(geom.body)
+                hot = effects.lighter(ctx.color, 200)
+                hot.setAlphaF(0.85)
+                p.setPen(QPen(hot, 2.6, Qt.SolidLine, Qt.RoundCap))
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(surface_path(ctx.fill, geom.axis, ctx.wave))
+                p.restore()
+                p.setPen(Qt.NoPen)
+
+    if geom.over is not None and (look.show_number
+                                  or look.style not in shapes.NUMBER_STYLES):
+        geom.over(p, level, ctx.color, ctx.fill, size)
+
+    if fx.post is not None:
+        fx.post(p, ctx)
 
     p.end()
     return pm
 
 
-def make_icon(style: str, level: int, status: str, phase: float = 0.0,
-              scheme: str = "level", present: bool = True) -> QIcon:
+# A fase é quantizada e o QIcon guardado: depois da primeira volta da animação
+# o laço inteiro sai do cache, e o custo vira só o envio pro StatusNotifierItem.
+PHASE_STEPS = 120
+
+
+@lru_cache(maxsize=512)
+def _icon_cached(key: tuple, level: int, status: str, present: bool,
+                 effect: str, qphase: int, animating: bool) -> QIcon:
+    look = Look(*key)
+    phase = qphase / PHASE_STEPS
     icon = QIcon()
-    for s in SIZES:
-        icon.addPixmap(_render(s, style, level, status, phase, scheme, present))
+    for size in (ANIM_SIZES if animating else SIZES):
+        icon.addPixmap(render(size, look, level, status, present, effect, phase))
     return icon
 
 
-def animates(status: str, level: int) -> bool:
-    """Só anima quando há motivo — fora disso o timer fica parado."""
-    return status == "charging" or (
-        level < 20 and status in ("discharging", "settling"))
+def make_icon(look: Look, level: int, status: str, present: bool,
+              effect: str = "none", phase: float = 0.0,
+              animating: bool = False) -> QIcon:
+    qphase = int(round(phase * PHASE_STEPS)) % PHASE_STEPS
+    return _icon_cached(look.key(), level, status, present, effect, qphase,
+                        animating)

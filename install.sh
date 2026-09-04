@@ -79,7 +79,7 @@ else
 fi
 
 echo
-echo "  stop:        systemctl --user stop $APP"
-echo "  restart:     systemctl --user restart $APP"
+echo "  stop:         systemctl --user stop $APP"
+echo "  restart:      systemctl --user restart $APP"
 echo "  no autostart: systemctl --user disable $APP"
-echo "  change icon:  right-click the tray icon > Icon"
+echo "  settings:     right-click the tray icon > Preferences  (or double-click it)"

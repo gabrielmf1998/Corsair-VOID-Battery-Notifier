@@ -140,12 +140,17 @@ class BatteryMonitor:
 
     def diagnostics(self) -> str:
         """Texto colável para depurar o que o driver está reportando."""
+        from . import __version__
         paths = sorted(glob.glob(GLOB))
         if not paths:
-            return "no corsair-void-*-battery device found"
+            return (f"corsair-void-notifier {__version__}\n"
+                    "no corsair-void-*-battery device found\n"
+                    "battery reporting needs hid-corsair-void (Linux >= 6.13) "
+                    "and a wireless VOID")
         base = Path(paths[0])
         r = self.read()
         return (
+            f"app             corsair-void-notifier {__version__}\n"
             f"device          {base}\n"
             f"model_name      {_read(base / 'model_name')}\n"
             f"capacity        {_read(base / 'capacity')}  (raw, unfiltered)\n"
