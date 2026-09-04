@@ -91,11 +91,11 @@ class StyleTile(QAbstractButton):
         self.phase = 0.0
         self.setCheckable(True)
         self.setToolTip(label)
-        self.setFixedSize(96, 92)
+        self.setFixedSize(92, 88)
         self.setCursor(Qt.PointingHandCursor)
 
     def sizeHint(self) -> QSize:
-        return QSize(96, 92)
+        return QSize(92, 88)
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -133,30 +133,37 @@ class ColorSwatch(QAbstractButton):
     senão 'level' e 'green' ficariam idênticos na tela."""
 
     def __init__(self, key: str, label: str, color: QColor, kind: str = "fixed",
-                 parent=None) -> None:
+                 stops=None, parent=None) -> None:
         super().__init__(parent)
         self.key = key
         self.color = color
         self.kind = kind
+        self.stops = stops
         self.setCheckable(True)
         self.setToolTip(label)
-        self.setFixedSize(30, 30)
+        self.setFixedSize(26, 26)
         self.setCursor(Qt.PointingHandCursor)
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
-        disc = QRectF(5, 5, 20, 20)
+        disc = QRectF(3, 3, 20, 20)
         if self.kind == "level":
             for i, col in enumerate(("#ff453a", "#ffb020", "#3ddc84")):
                 p.setBrush(QColor(col))
                 p.drawPie(disc, int((90 + i * 120) * 16), 120 * 16)
-        elif self.kind == "spectrum":
+        elif self.kind in ("spectrum", "gradient", "hue"):
             grad = QLinearGradient(disc.topLeft(), disc.bottomRight())
-            grad.setColorAt(0.0, QColor("#ff453a"))
-            grad.setColorAt(0.5, QColor("#ffb020"))
-            grad.setColorAt(1.0, QColor("#3ddc84"))
+            if self.kind == "spectrum":
+                stops = ("#ff453a", "#ffb020", "#3ddc84")
+            elif self.kind == "hue":
+                stops = [QColor.fromHsvF(h / 6 * 0.85, 0.9, 1.0).name()
+                         for h in range(7)]
+            else:
+                stops = self.stops or ("#888888", "#cccccc")
+            for i, colour in enumerate(stops):
+                grad.setColorAt(i / (len(stops) - 1), QColor(colour))
             p.setBrush(QBrush(grad))
             p.drawEllipse(disc)
         else:
@@ -165,16 +172,16 @@ class ColorSwatch(QAbstractButton):
             if self.kind == "custom":
                 # marca de "escolha sua": um risco branco no canto
                 p.setPen(QPen(QColor("#ffffff"), 2.0, Qt.SolidLine, Qt.RoundCap))
-                p.drawLine(11, 15, 19, 15)
-                p.drawLine(15, 11, 15, 19)
+                p.drawLine(9, 13, 17, 13)
+                p.drawLine(13, 9, 13, 17)
         if self.isChecked():
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(self.palette().color(QPalette.Highlight), 2.5))
-            p.drawEllipse(QRectF(2, 2, 26, 26))
+            p.drawEllipse(QRectF(1.4, 1.4, 23.2, 23.2))
         elif self.underMouse():
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(self.palette().color(QPalette.Text), 1.2))
-            p.drawEllipse(QRectF(2.5, 2.5, 25, 25))
+            p.drawEllipse(QRectF(1.8, 1.8, 22.4, 22.4))
 
 
 class Preferences(QDialog):
@@ -196,7 +203,7 @@ class Preferences(QDialog):
 
         self.setWindowTitle("Corsair VOID Battery Notifier")
         self.setMinimumWidth(660)
-        self.resize(720, 760)
+        self.resize(730, 830)
 
         root = QVBoxLayout(self)
         root.addWidget(self._build_header())
@@ -326,6 +333,9 @@ class Preferences(QDialog):
         return look, level, status, present, fx
 
     def _tick(self) -> None:
+        self._ticks = getattr(self, "_ticks", 0) + 1
+        if self._ticks % 40 == 0 and hasattr(self, "eta_now"):
+            self._refresh_eta()
         self.phase = (self.phase + self.cfg["speed"] / 100.0 * 0.022) % 1.0
         for prev in self.previews:
             prev.phase = self.phase
@@ -370,25 +380,24 @@ class Preferences(QDialog):
 
         colours = QGroupBox("Colour")
         cl = QVBoxLayout(colours)
-        swatch_row = QHBoxLayout()
-        swatch_row.setSpacing(2)
+        swatch_grid = QGridLayout()
+        swatch_grid.setSpacing(2)
         self.swatches: list[ColorSwatch] = []
-        for key, (label, kind, fixed) in icons.SCHEMES.items():
-            if kind == "level":
+        per_row = 13
+        for i, (key, (label, kind, fixed)) in enumerate(icons.SCHEMES.items()):
+            if kind in ("level", "spectrum", "gradient", "hue"):
                 col = QColor("#3ddc84")
-            elif kind == "spectrum":
-                col = QColor("#ffb020")
             elif kind == "custom":
                 col = QColor(self.cfg["custom_color"])
             else:
                 col = QColor(fixed)
-            sw = ColorSwatch(key, label, col, kind)
+            sw = ColorSwatch(key, label, col, kind, fixed)
             sw.setChecked(key == self.cfg["scheme"])
             sw.clicked.connect(lambda _=False, k=key: self._pick_scheme(k))
-            swatch_row.addWidget(sw)
+            swatch_grid.addWidget(sw, i // per_row, i % per_row)
             self.swatches.append(sw)
-        swatch_row.addStretch(1)
-        cl.addLayout(swatch_row)
+        swatch_grid.setColumnStretch(per_row, 1)
+        cl.addLayout(swatch_grid)
 
         self.scheme_label = QLabel()
         self.scheme_label.setStyleSheet("color: palette(mid);")
@@ -766,6 +775,41 @@ class Preferences(QDialog):
         form.addRow("", self.boot_check)
         lay.addLayout(form)
 
+        est = QGroupBox("Time remaining")
+        el = QVBoxLayout(est)
+        self.eta_check = QCheckBox("Show how much time is left")
+        self.eta_check.setChecked(self.cfg["eta"])
+        self.eta_check.toggled.connect(lambda v: self._set("eta", v))
+        el.addWidget(self.eta_check)
+
+        self.eta_now = QLabel()
+        self.eta_now.setWordWrap(True)
+        el.addWidget(self.eta_now)
+
+        self.eta_detail = QLabel()
+        self.eta_detail.setWordWrap(True)
+        self.eta_detail.setStyleSheet("color: palette(mid);")
+        el.addWidget(self.eta_detail)
+
+        how = QLabel(
+            "The headset reports a percentage and nothing else, so there is no "
+            "time to read anywhere. These are measured here: the drain from how "
+            "fast the percentage actually falls, the charge rate from charges "
+            "timed on this machine. With too little measured, the app says so "
+            "instead of guessing.")
+        how.setWordWrap(True)
+        how.setStyleSheet("color: palette(mid);")
+        el.addWidget(how)
+
+        forget = QPushButton("Forget what was measured")
+        forget.clicked.connect(self._forget_eta)
+        row0 = QHBoxLayout()
+        row0.addWidget(forget)
+        row0.addStretch(1)
+        el.addLayout(row0)
+        lay.addWidget(est)
+        self._refresh_eta()
+
         upd = QGroupBox("Updates")
         ul = QVBoxLayout(upd)
         self.auto_check = QCheckBox("Check GitHub for a new version once a day")
@@ -817,6 +861,31 @@ class Preferences(QDialog):
         lay.addWidget(about)
         lay.addStretch(1)
         return page
+
+    def _refresh_eta(self) -> None:
+        if self.tray is None:
+            self.eta_now.setText("—")
+            self.eta_detail.setText("")
+            return
+        e = self.tray.eta
+        self.eta_now.setText(f"<b>{e.text.capitalize()}</b>" if e.ok
+                             else f"No number yet — {e.pending}.")
+        self.eta_now.setTextFormat(Qt.RichText)
+        self.eta_detail.setText(self.tray.estimator.summary())
+
+    def _forget_eta(self) -> None:
+        if self.tray is None:
+            return
+        answer = QMessageBox.question(
+            self, "Forget measurements",
+            "Throw away the measured drain and the timed charges?\n\n"
+            "The app will go back to saying it has no number until it has "
+            "measured enough again.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self.tray.estimator.forget()
+            self.tray.refresh()
+            self._refresh_eta()
 
     def _autostart(self, value: bool) -> None:
         if self.tray is None:

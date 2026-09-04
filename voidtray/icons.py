@@ -45,6 +45,27 @@ SCHEMES: dict[str, tuple[str, str, str | None]] = {
     "lime":     ("Lime", "fixed", "#a3e635"),
     "green":    ("Green", "fixed", "#3ddc84"),
     "white":    ("White", "fixed", "#ffffff"),
+    "hotpink":  ("Hot pink", "fixed", "#ff2d9b"),
+    "gold":     ("Gold", "fixed", "#ffcc33"),
+    "icy":      ("Ice blue", "fixed", "#a5f3fc"),
+    "mint":     ("Mint", "fixed", "#6ee7b7"),
+    "lavender": ("Lavender", "fixed", "#c4b5fd"),
+    "coral":    ("Coral", "fixed", "#ff7a6b"),
+    "crimson":  ("Crimson", "fixed", "#dc2626"),
+    "emerald":  ("Emerald", "fixed", "#10b981"),
+    "sky":      ("Sky", "fixed", "#38bdf8"),
+    "peach":    ("Peach", "fixed", "#ffb4a2"),
+    "steel":    ("Steel", "fixed", "#94a3b8"),
+    "ultra":    ("Ultraviolet", "fixed", "#8b5cf6"),
+    # degradês percorridos pelo nível
+    "hue":      ("Rainbow by level", "hue", None),
+    "fire":     ("Fire", "gradient", ("#ff2d20", "#ff7a1a", "#ffd400")),
+    "ice":      ("Ice", "gradient", ("#2563eb", "#22d3ee", "#e0f7ff")),
+    "toxic":    ("Toxic", "gradient", ("#166534", "#65a30d", "#bef264")),
+    "sunset":   ("Sunset", "gradient", ("#7c3aed", "#ec4899", "#fb923c")),
+    "ocean":    ("Ocean", "gradient", ("#0c4a6e", "#0ea5e9", "#5eead4")),
+    "candy":    ("Candy", "gradient", ("#f472b6", "#c4b5fd", "#7dd3fc")),
+    "cyber":    ("Cyberpunk", "gradient", ("#ff2bd6", "#7c3aed", "#22d3ee")),
     "custom":   ("Custom colour…", "custom", None),
 }
 
@@ -108,6 +129,16 @@ def scheme_color(look: Look, level: int) -> QColor:
         t = max(0.0, min(1.0, level / 85.0))
         return _mix(C_LOW, C_MID, t / 0.5) if t < 0.5 \
             else _mix(C_MID, C_HIGH, (t - 0.5) / 0.5)
+    if kind == "hue":
+        # vermelho -> violeta conforme enche; 0 e 100 não podem cair na mesma cor
+        c = QColor()
+        c.setHsvF(max(0.0, min(1.0, level / 100.0)) * 0.85, 0.9, 1.0)
+        return c
+    if kind == "gradient":
+        stops = fixed
+        t = max(0.0, min(0.9999, level / 100.0)) * (len(stops) - 1)
+        i = int(t)
+        return _mix(QColor(stops[i]), QColor(stops[i + 1]), t - i)
     if kind == "custom":
         c = QColor(look.custom)
         return c if c.isValid() else QColor("#ffd200")
@@ -323,6 +354,11 @@ def render(size: int, look: Look, level: int, status: str, present: bool,
         fx.post(p, ctx)
 
     p.end()
+
+    # o glitch mexe na imagem pronta: é o que rasga o ícone inteiro (número,
+    # velas e tudo) em vez de colar um enfeite por cima dele
+    if fx.pixel is not None:
+        pm = QPixmap.fromImage(fx.pixel(pm.toImage(), ctx))
     return pm
 
 

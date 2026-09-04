@@ -20,8 +20,8 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QLinearGradient, QPainter,
-                           QPainterPath, QPen, QRadialGradient)
+from PySide6.QtGui import (QBrush, QColor, QImage, QLinearGradient,
+                           QPainter, QPainterPath, QPen, QRadialGradient)
 
 
 @dataclass
@@ -493,16 +493,233 @@ def _post_alert(p: QPainter, ctx: Ctx) -> None:
     p.drawEllipse(QPointF(cx, cy + 8.5), 3.0, 3.0)
 
 
+# ── arco-íris ───────────────────────────────────────────────
+#
+# Cor deixa de ser fixa e passa a ser função da fase. Como o `pre` roda antes
+# da forma ser desenhada, trocar `ctx.color` recolore tudo — inclusive a pista,
+# via `track_color` do renderizador.
+
+def _hue(h: float, sat: float = 0.95, val: float = 1.0) -> QColor:
+    c = QColor()
+    c.setHsvF(h % 1.0, max(0.0, min(1.0, sat)), max(0.0, min(1.0, val)))
+    return c
+
+
+def _pre_rainbow(ctx: Ctx) -> None:
+    ctx.color = _hue(ctx.phase, 0.85, 1.0)
+    ctx.glow = max(ctx.glow, 0.5)
+
+
+def _pre_crazy_rainbow(ctx: Ctx) -> None:
+    ctx.color = _hue(ctx.phase * 3.0, 1.0, 1.0)
+    ctx.glow = max(ctx.glow, 0.55 + 0.45 * wave01(ctx.phase * 3))
+    ctx.scale = 1.0 + 0.05 * wave01(ctx.phase * 6)
+    ctx.dx = math.sin(ctx.phase * 2 * math.pi * 5) * 1.2
+
+
+def _pre_party(ctx: Ctx) -> None:
+    """Salta de cor em cor, em degraus, como luz de festa."""
+    step = int(ctx.phase * 8)
+    ctx.color = _hue(_rng(step, 5.5), 1.0, 1.0)
+    beat = smooth(max(0.0, 1.0 - (ctx.phase * 8 % 1.0) * 2.2))
+    ctx.glow = max(ctx.glow, 0.35 + 0.65 * beat)
+    ctx.scale = 1.0 + 0.06 * beat
+
+
+def _rainbow_gradient(ctx: Ctx, turns: float, angle: float) -> QLinearGradient:
+    a = angle * 2 * math.pi
+    dx, dy = math.cos(a) * 90, math.sin(a) * 90
+    grad = QLinearGradient(QPointF(50 - dx / 2, 50 - dy / 2),
+                           QPointF(50 + dx / 2, 50 + dy / 2))
+    for i in range(13):
+        t = i / 12
+        grad.setColorAt(t, _hue(t * turns + ctx.phase, 0.95, 1.0))
+    return grad
+
+
+def _paint_rainbow_over(p: QPainter, ctx: Ctx, turns: float,
+                        angle: float, alpha: float) -> None:
+    """Recolore o que já foi desenhado, sem pintar fora dele.
+
+    SourceAtop é a peça central: ele só escreve onde já existe alfa, então o
+    arco-íris segue exatamente a silhueta do estilo escolhido, seja qual for."""
+    p.save()
+    p.setOpacity(alpha)
+    p.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(_rainbow_gradient(ctx, turns, angle)))
+    p.drawRect(QRectF(-10, -10, 120, 120))
+    p.restore()
+
+
+def _post_rainbow_wave(p: QPainter, ctx: Ctx) -> None:
+    _paint_rainbow_over(p, ctx, 1.0, 0.12, 0.92)
+
+
+def _post_crazy_rainbow_wave(p: QPainter, ctx: Ctx) -> None:
+    _paint_rainbow_over(p, ctx, 2.4, ctx.phase * 1.5, 1.0)
+    # brilho extra correndo por cima, senão a cor sozinha fica chapada
+    _post_shine(p, ctx)
+
+
+# ── glitch ──────────────────────────────────────────────────
+#
+# Estes mexem na imagem já pronta, não no desenho: é a única forma de rasgar o
+# ícone de verdade (número, velas e tudo) em vez de colar um enfeite por cima.
+# Tudo é feito com QPainter e modos de composição — nenhum laço de pixel em
+# Python, senão a animação não pagaria o próprio custo.
+
+def _channel(img: QImage, colour: QColor) -> QImage:
+    """Isola um canal multiplicando a imagem pela cor pura.
+
+    Multiply no Qt também COMPÕE: onde o destino é transparente sobra a cor
+    pura, e os três canais somados davam um fundo branco sólido no ícone
+    inteiro. DestinationIn logo depois devolve o alfa original e o fundo some."""
+    layer = img.copy()
+    p = QPainter(layer)
+    p.setCompositionMode(QPainter.CompositionMode_Multiply)
+    p.fillRect(layer.rect(), colour)
+    p.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+    p.drawImage(0, 0, img)
+    p.end()
+    return layer
+
+
+def _split(img: QImage, dx: int, dy: int = 0) -> QImage:
+    """Aberração cromática: R pra um lado, B pro outro, G no lugar."""
+    if dx == 0 and dy == 0:
+        return img
+    out = QImage(img.size(), QImage.Format_ARGB32)
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.setCompositionMode(QPainter.CompositionMode_Plus)
+    for colour, ox, oy in ((QColor(255, 0, 0), dx, dy),
+                           (QColor(0, 255, 0), 0, 0),
+                           (QColor(0, 0, 255), -dx, -dy)):
+        p.drawImage(ox, oy, _channel(img, colour))
+    p.end()
+    return out
+
+
+def _slices(img: QImage, seed: int, bands: int, amp: float) -> QImage:
+    """Fatias horizontais deslocadas, deixando o rasgo aparecer."""
+    w, h = img.width(), img.height()
+    if h < 8 or bands <= 0:
+        return img
+    out = img.copy()
+    p = QPainter(out)
+    p.setCompositionMode(QPainter.CompositionMode_Source)
+    for i in range(bands):
+        y = int(_rng(seed * 7 + i, 1.7) * h)
+        bh = max(1, int(h * (0.05 + 0.12 * _rng(seed * 11 + i, 3.3))))
+        bh = min(bh, h - y) if y < h else 0
+        if bh <= 0:
+            continue
+        shift = int(round((_rng(seed * 13 + i, 8.1) - 0.5) * 2 * amp * w))
+        if shift == 0:
+            continue
+        band = img.copy(0, y, w, bh)
+        p.fillRect(0, y, w, bh, Qt.transparent)
+        p.drawImage(shift, y, band)
+    p.end()
+    return out
+
+
+def _blocks(img: QImage, ctx: Ctx, seed: int, count: int) -> QImage:
+    """Blocos de ruído, como um quadro que não terminou de chegar."""
+    w, h = img.width(), img.height()
+    out = img
+    p = QPainter(out)
+    # SourceAtop mantém o ruído dentro do ícone; com Plus os blocos apareciam
+    # soltos no painel, do lado de fora do desenho
+    p.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+    p.setPen(Qt.NoPen)
+    for i in range(count):
+        bw = max(1, int(w * (0.12 + 0.3 * _rng(seed * 3 + i, 2.2))))
+        bh = max(1, int(h * (0.02 + 0.06 * _rng(seed * 5 + i, 4.4))))
+        x = int(_rng(seed * 17 + i, 6.6) * (w - bw))
+        y = int(_rng(seed * 19 + i, 9.9) * (h - bh))
+        c = QColor(ctx.color) if i % 2 else QColor("#ffffff")
+        c.setAlphaF(0.25 + 0.35 * _rng(seed * 23 + i, 1.1))
+        p.setBrush(c)
+        p.drawRect(x, y, bw, bh)
+    p.end()
+    return out
+
+
+def _scanlines(img: QImage, alpha: float, gap: int = 3) -> QImage:
+    out = img
+    p = QPainter(out)
+    # mesma armadilha do _channel: Multiply pintaria as linhas no vazio também
+    p.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+    dark = QColor(0, 0, 0)
+    dark.setAlphaF(alpha)
+    for y in range(0, img.height(), gap):
+        p.fillRect(0, y, img.width(), 1, dark)
+    p.end()
+    return out
+
+
+def _glitch_frame(img: QImage, ctx: Ctx, hard: bool) -> QImage:
+    """Nem todo quadro estala: o glitch bom é o que aparece e some."""
+    steps = 16 if hard else 12
+    seed = int(ctx.phase * steps)
+    burst = _rng(seed, 0.3)
+    active = burst > (0.35 if hard else 0.62)
+    scale = img.width() / 48.0
+
+    if not active:
+        return _split(img, max(1, int(round(1 * scale)))) if hard else img
+
+    amp = (0.16 if hard else 0.07) * (0.4 + 0.6 * _rng(seed, 4.7))
+    img = _slices(img, seed, 5 if hard else 2, amp)
+    img = _split(img, max(1, int(round((4 if hard else 2) * scale * (0.5 + burst)))),
+                 int(round((1 if hard else 0) * scale)))
+    if hard:
+        img = _blocks(img, ctx, seed, 3)
+    return img
+
+
+def _pixel_glitch(img: QImage, ctx: Ctx) -> QImage:
+    return _glitch_frame(img, ctx, hard=False)
+
+
+def _pixel_crazy_glitch(img: QImage, ctx: Ctx) -> QImage:
+    return _glitch_frame(img, ctx, hard=True)
+
+
+def _pixel_vhs(img: QImage, ctx: Ctx) -> QImage:
+    """Fita gasta: aberração constante, linhas e um tremor lento."""
+    scale = img.width() / 48.0
+    img = _split(img, max(1, int(round(2 * scale))))
+    img = _scanlines(img, 0.35, max(2, int(round(3 * scale))))
+    seed = int(ctx.phase * 10)
+    if _rng(seed, 7.7) > 0.75:
+        img = _slices(img, seed, 2, 0.08)
+    return img
+
+
+def _pre_neon(ctx: Ctx) -> None:
+    """Letreiro de neon com mau contato."""
+    step = int(ctx.phase * 22)
+    dead = _rng(step, 2.9) > 0.86
+    ctx.alpha *= 0.16 if dead else (0.82 + 0.18 * _rng(step, 5.1))
+    ctx.glow = 0.0 if dead else 1.0
+    if not dead:
+        ctx.color = lighter(ctx.color, 125)
+
+
 @dataclass
 class Effect:
     key: str
     label: str
     pre: Callable | None = None
     post: Callable | None = None
+    pixel: Callable | None = None      # (QImage, Ctx) -> QImage
 
 
-def _fx(key, label, pre=None, post=None) -> Effect:
-    return Effect(key, label, pre, post)
+def _fx(key, label, pre=None, post=None, pixel=None) -> Effect:
+    return Effect(key, label, pre, post, pixel)
 
 
 EFFECTS: dict[str, Effect] = {e.key: e for e in [
@@ -532,7 +749,27 @@ EFFECTS: dict[str, Effect] = {e.key: e for e in [
     _fx("sparkle", "Sparkle", None, _post_sparkle),
     _fx("pop", "Pop", _pre_pop),
     _fx("check", "Checkmark", None, _post_check),
+    # arco-íris e glitch
+    _fx("rainbow", "Rainbow", _pre_rainbow),
+    _fx("rainbow_wave", "More rainbow", _pre_sheen, _post_rainbow_wave),
+    _fx("crazy_rainbow", "Crazy rainbow", _pre_crazy_rainbow,
+        _post_crazy_rainbow_wave),
+    _fx("party", "Party lights", _pre_party),
+    _fx("neon", "Neon flicker", _pre_neon),
+    _fx("glitch", "Glitch", None, None, _pixel_glitch),
+    _fx("crazy_glitch", "Crazy glitch", _pre_shake, None, _pixel_crazy_glitch),
+    _fx("vhs", "VHS", _pre_sheen, None, _pixel_vhs),
+    _fx("rainbow_glitch", "Rainbow glitch", _pre_rainbow, _post_rainbow_wave,
+        _pixel_glitch),
+    _fx("crazy_rainbow_glitch", "Crazy rainbow glitch", _pre_crazy_rainbow,
+        _post_crazy_rainbow_wave, _pixel_crazy_glitch),
 ]}
+
+# efeitos de puro espetáculo: valem em qualquer evento, então entram em todas
+# as listas de uma vez em vez de serem repetidos à mão em cada uma
+SHOWOFF = ["rainbow", "rainbow_wave", "crazy_rainbow", "rainbow_glitch",
+           "crazy_rainbow_glitch", "glitch", "crazy_glitch", "vhs", "party",
+           "neon"]
 
 # quais efeitos fazem sentido em cada evento (a ordem é a do menu)
 FOR_CHARGING = ["wave_rise", "wave", "rise", "comet", "shine", "scan", "spark",
@@ -545,6 +782,11 @@ FOR_CRITICAL = ["flash", "blink", "strobe", "shake", "alert", "pulse",
 FOR_FULL = ["halo", "sparkle", "shine", "pop", "check", "breathe", "glow",
             "pulse", "comet", "ripple", "none"]
 FOR_IDLE = ["none", "breathe", "glow", "pulse", "shine", "comet", "orbit"]
+
+for _list in (FOR_CHARGING, FOR_LOW, FOR_CRITICAL, FOR_FULL, FOR_IDLE):
+    # entram antes do "none" final, que é sempre a última opção da lista
+    _at = _list.index("none") if "none" in _list else len(_list)
+    _list[_at:_at] = SHOWOFF
 
 
 def options(event: str) -> list[tuple[str, str]]:

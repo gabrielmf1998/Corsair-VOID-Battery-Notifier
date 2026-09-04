@@ -35,7 +35,7 @@ held value never raises a warning — an alarm about a number the app knows is w
 be worse than staying quiet.
 
 State lives in `~/.local/state/void-tray/state.json`, outside `/tmp`, so it survives a
-reboot.
+reboot; the measurements behind the time estimate sit next to it in `eta.json`.
 
 ---
 
@@ -55,7 +55,7 @@ ring gauge, on a shield, and the headset with the sails stamped on the cup.
 `Bars` · `Dots` · `Segmented ring` · `Capsule` · `Hexagon` · `Shield` · `Tank` ·
 `Number badge` · `Cell`
 
-### 26 animation effects, assigned per event
+### 36 animation effects, assigned per event
 
 The v1 animation was one hardcoded motion per style. Now the shape and the motion are
 separate things, so **every effect works with every style** — and you pick a different one
@@ -63,11 +63,23 @@ for each event:
 
 | Event | Effects offered |
 |---|---|
-| **Charging** | Liquid rise · Liquid wave · Fill rise · Comet · Shine sweep · Scan line · Rising sparks · Lightning bolt · Electric arcs · Ripple · Orbiting dot · Pulse · Breathe · Throb · Steady glow · None |
-| **Fully charged** | Halo rings · Sparkle · Shine sweep · Pop · Checkmark · Breathe · Steady glow · Pulse · Comet · Ripple · None |
-| **Low battery** | Breathe · Pulse · Blink · Heartbeat flash · Throb · Shake · Halo rings · Alert badge · Draining · Steady glow · None |
-| **Critical battery** | Heartbeat flash · Blink · Strobe · Shake · Alert badge · Pulse · Breathe · Halo rings · Draining · Throb · None |
-| **Normal (idle)** | None · Breathe · Steady glow · Pulse · Shine sweep · Comet · Orbiting dot |
+| **Charging** | Liquid rise · Liquid wave · Fill rise · Comet · Shine sweep · Scan line · Rising sparks · Lightning bolt · Electric arcs · Ripple · Orbiting dot · Pulse · Breathe · Throb · Steady glow |
+| **Fully charged** | Halo rings · Sparkle · Shine sweep · Pop · Checkmark · Breathe · Steady glow · Pulse · Comet · Ripple |
+| **Low battery** | Breathe · Pulse · Blink · Heartbeat flash · Throb · Shake · Halo rings · Alert badge · Draining · Steady glow |
+| **Critical battery** | Heartbeat flash · Blink · Strobe · Shake · Alert badge · Pulse · Breathe · Halo rings · Draining · Throb |
+| **Normal (idle)** | Breathe · Steady glow · Pulse · Shine sweep · Comet · Orbiting dot |
+| **Any of them** | Rainbow · More rainbow · Crazy rainbow · Rainbow glitch · Crazy rainbow glitch · Glitch · Crazy glitch · VHS · Party lights · Neon flicker · None |
+
+![rainbow and glitch effects](assets/effects.png)
+
+The glitch family is not a decoration painted on top — it post-processes the
+finished frame, so the tear takes the number, the sails and everything else with
+it. Channel splitting, band displacement and noise are all done with Qt
+composition modes rather than per-pixel Python, which is why the heaviest one
+still costs under a millisecond a frame before the cache even gets involved.
+
+The rainbow family recolours through `SourceAtop`, so the colour follows
+whatever silhouette the chosen style has, exactly.
 
 Charging fills the icon the honest way: the **real level stays solid** underneath and the
 rising wave on top is drawn translucent, so the animation never pretends the battery is
@@ -77,10 +89,12 @@ a wave surface you can see.
 The animation timer **only runs when there is something to animate**, and the rendered
 frames are cached: after one loop the animation costs about **0.5% of one core** at 30 fps.
 
-### 17 colour schemes
+### 37 colour schemes
 
 Level based (green / amber / red, following *your* thresholds), a smooth spectrum,
-monochrome, thirteen fixed accents, and **any colour you pick** from a colour dialog.
+a full rainbow mapped to the level, monochrome, seven gradients (`Fire` · `Ice` ·
+`Toxic` · `Sunset` · `Ocean` · `Candy` · `Cyberpunk`), twenty-five fixed accents,
+and **any colour you pick** from a colour dialog.
 
 ### Everything else you can set
 
@@ -91,11 +105,31 @@ monochrome, thirteen fixed accents, and **any colour you pick** from a colour di
 | Sounds | per event — critical, low, full, charger plugged in, headset connected, headset disconnected |
 | Sound source | anything in the sound themes installed on the machine, **or any audio file you point at**, with a volume slider and a play button per row |
 | Animation | effect per event, speed, frame rate (12–60), how long the full-charge animation lasts |
+| Time left | shown or hidden, with the measurements it rests on and a reset button |
 | Icon | style, colour, glow strength, line weight, percentage shown inside the icon |
 | General | polling interval, start at login, update checking |
 
 Every control applies **immediately**, with a live preview of the icon at the three sizes
 a tray actually asks for. There is no OK button to forget to press.
+
+### Time remaining, measured rather than guessed
+
+The headset reports one number — a percentage — and nothing else. No current, no
+voltage, no time. So there is no ETA to read anywhere, and inventing one from a
+datasheet figure would be a decoration, not information. This app measures it on
+your machine instead:
+
+| | How the number is obtained |
+|---|---|
+| **On battery** | A least-squares fit over how fast the percentage actually falls in the recent window. The local slope is the right predictor, because a lithium discharge curve is not a straight line — what matters is the rate *now*. |
+| **Charging** | Cannot be watched live: the reading is voltage based and jumps to ~100% the moment the cable goes in, so the displayed level is frozen. What can be measured is a charge that *finished*: plugged in at X%, driver said `Full` after T → `(100-X)/T`. Or plugged in at X%, unplugged, reading settled at Y → `(Y-X)/T`. Both are real percentage gains over a stopwatch. The rate used is the **median** of the last timed charges. |
+
+Until there is enough evidence — about 20 minutes of use and a 2% drop for the
+drain, one timed charge for the charge rate — the app says *what it is still
+waiting for* instead of printing a number. **Preferences → General → Time
+remaining** shows the measured rates, how many readings they rest on, and a
+button to throw them away and start over. The same lines go into **Copy
+diagnostics**.
 
 ### Update check
 
@@ -170,14 +204,14 @@ No compiler, no build step, no daemon of its own.
 ### Fedora / Fedora KDE, Nobara, and other RPM distros
 
 ```bash
-sudo dnf install ./corsair-void-battery-notifier-2.0.0-1.fc46.noarch.rpm
+sudo dnf install ./corsair-void-battery-notifier-2.1.0-1.fc46.noarch.rpm
 systemctl --user enable --now corsair-void-notifier
 ```
 
 ### Arch, CachyOS, EndeavourOS, Manjaro
 
 ```bash
-sudo pacman -U ./corsair-void-battery-notifier-2.0.0-1-any.pkg.tar.zst
+sudo pacman -U ./corsair-void-battery-notifier-2.1.0-1-any.pkg.tar.zst
 systemctl --user enable --now corsair-void-notifier
 ```
 
@@ -234,7 +268,8 @@ Sounds go out through PipeWire over a unix socket, which network isolation does 
 voidtray/
 ├── battery.py   sysfs reading + the held-value policy
 ├── shapes.py    the 23 icon geometries (cached, colour-free)
-├── effects.py   the 26 animation effects, shape agnostic
+├── effects.py   the 36 animation effects, shape agnostic
+├── eta.py       measures the drain and learns the charge rate
 ├── icons.py     renderer: shape + effect + colour -> QIcon
 ├── sounds.py    catalogue of system sounds + playback
 ├── config.py    every setting, its default and its range
@@ -249,8 +284,9 @@ packaging/
 ```
 
 A shape only describes geometry — a fillable silhouette, an optional centreline and which
-way it fills. An effect only manipulates the drawing context. That is the whole reason
-23 × 26 combinations exist without 598 special cases.
+way it fills. An effect only manipulates the drawing context, in three moments: `pre`
+before the shape is drawn, `post` over it, and `pixel` on the finished image. That is the
+whole reason 23 × 36 combinations exist without 828 special cases.
 
 Regenerating the images in this README:
 
@@ -258,6 +294,7 @@ Regenerating the images in this README:
 python3 tools/make_assets.py            # app icons + assets/styles.png
 python3 tools/make_screenshot.py icon   # assets/preferences.png
 python3 tools/fx_strip.py /tmp/fx.png charging ring 62   # one effect per row
+python3 tools/showcase.py void          # assets/effects.png
 ```
 
 ---

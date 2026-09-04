@@ -9,7 +9,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from . import __version__, effects, icons, prefs, shapes, sounds, updates
+from . import __version__, effects, eta, icons, prefs, shapes, sounds, updates
 from .battery import BatteryMonitor, Reading
 from .config import Config
 
@@ -24,8 +24,10 @@ class Tray(QSystemTrayIcon):
         super().__init__()
         self.cfg = Config()
         self.monitor = BatteryMonitor()
+        self.estimator = eta.Estimator()
         self.player = sounds.Player(self.cfg["snd_volume"])
         self.reading = Reading()
+        self.eta = eta.Estimate()
         self.phase = 0.0
         self.dialog: prefs.Preferences | None = None
         self.pending_update = None
@@ -103,6 +105,9 @@ class Tray(QSystemTrayIcon):
         self.subheader = QAction("", self.menu)
         self.subheader.setEnabled(False)
         self.menu.addAction(self.subheader)
+        self.eta_line = QAction("", self.menu)
+        self.eta_line.setEnabled(False)
+        self.menu.addAction(self.eta_line)
         self.menu.addSeparator()
 
         act_prefs = QAction("Preferences…", self.menu)
@@ -199,6 +204,9 @@ class Tray(QSystemTrayIcon):
     # ── ciclo ───────────────────────────────────────────────
     def refresh(self) -> None:
         self.reading = self.monitor.read()
+        self.estimator.update(self.reading)
+        # calculada uma vez por leitura, não a cada quadro da animação
+        self.eta = self.estimator.estimate(self.reading)
         self._track_transitions()
         self._update_visual()
         self._maybe_alert()
@@ -242,11 +250,35 @@ class Tray(QSystemTrayIcon):
             if r.held:
                 tip.append(f"Raw driver reading: {r.raw}% "
                            "(discarded — it is voltage based)")
+            self._update_eta_line(tip)
             self.setToolTip("\n".join(tip))
         else:
             self.header.setText("Headset disconnected")
             self.subheader.setText("dongle unplugged or headset powered off")
+            self.eta_line.setVisible(False)
             self.setToolTip("Headset disconnected")
+
+    def _update_eta_line(self, tip: list[str]) -> None:
+        """Linha do tempo restante — some quando o usuário desliga a opção."""
+        if not self.cfg["eta"]:
+            self.eta_line.setVisible(False)
+            return
+        self.eta_line.setVisible(True)
+        e = self.eta
+        if e.ok:
+            self.eta_line.setText(e.text.capitalize())
+            tip.append(e.text.capitalize())
+            if e.kind == "empty" and e.rate:
+                tip.append(f"Measured drain: {e.rate:.1f} %/h "
+                           f"over the last {eta.human(e.span)}")
+            elif e.kind == "full" and e.rate:
+                tip.append(f"Measured charge: {e.rate:.1f} %/h, "
+                           f"from {e.learned} timed charge(s)")
+        else:
+            self.eta_line.setText("Time left: measuring…")
+            self.eta_line.setToolTip(e.pending)
+            if e.pending:
+                tip.append(f"Time left: {e.pending}")
 
     # ── avisos e sons ───────────────────────────────────────
     def _track_transitions(self) -> None:
@@ -311,12 +343,14 @@ class Tray(QSystemTrayIcon):
 
         self._warned_at_level = level_band
         self._warned_time = now
+        left = (f" About {self.eta.text}."
+                if c["eta"] and self.eta.ok and self.eta.kind == "empty" else "")
         if critical:
             self.notify(f"{APP_NAME} — {r.level}%",
-                        "Battery critical, charge it now.", "crit")
+                        "Battery critical, charge it now." + left, "crit")
             self.play_sound(c["snd_crit"] if c["snd_crit_on"] else "")
         else:
-            self.notify(f"{APP_NAME} — {r.level}%", "Battery low.", "low")
+            self.notify(f"{APP_NAME} — {r.level}%", "Battery low." + left, "low")
             self.play_sound(c["snd_low"] if c["snd_low_on"] else "")
 
     def notify(self, title: str, body: str, kind: str = "", force: bool = False) -> None:
@@ -439,7 +473,10 @@ class Tray(QSystemTrayIcon):
             self.open_preferences()
 
     def copy_diagnostics(self) -> None:
-        QGuiApplication.clipboard().setText(self.monitor.diagnostics())
+        text = (self.monitor.diagnostics() + "\n"
+                + self.estimator.summary() + "\n"
+                + f"estimate       {self.eta.text or self.eta.pending}")
+        QGuiApplication.clipboard().setText(text)
         self.notify(APP_NAME, "Diagnostics copied to the clipboard.", force=True)
 
     def explain(self) -> None:

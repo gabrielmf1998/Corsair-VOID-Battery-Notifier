@@ -2,7 +2,7 @@
 %global bindir  corsair-void-notifier
 
 Name:           %{appname}
-Version:        2.0.0
+Version:        2.1.0
 Release:        1%{?dist}
 Summary:        Corsair VOID headset battery notifier for the system tray
 
@@ -27,11 +27,17 @@ you plug the cable in, even on a dead battery. This app discards the reading
 while charging and holds the last trustworthy value instead of showing a
 number it knows is wrong.
 
-Twenty-three vector icon styles (five Corsair themed), seventeen colour schemes
-including a custom colour, and twenty-six animation effects you can assign per
-event: charging, fully charged, low battery, critical battery and idle. Every
-effect works with every style, and there is a preferences window with a live
-preview so you can see what you are choosing.
+Twenty-three vector icon styles (five Corsair themed), thirty-seven colour
+schemes including gradients and a custom colour, and thirty-six animation
+effects you can assign per event: charging, fully charged, low battery,
+critical battery and idle. Every effect works with every style, rainbow and
+glitch families included, and there is a preferences window with a live preview
+so you can see what you are choosing.
+
+It also tells you how much time is left, measured rather than guessed: the
+drain is fitted from how fast the percentage really falls, and the charge rate
+is learned from charges timed on the machine. With too little measured it says
+so instead of printing a number.
 
 Thresholds, repeat interval, desktop notifications, per-event sounds picked
 from the sound themes already installed (or any file you point at), volume,

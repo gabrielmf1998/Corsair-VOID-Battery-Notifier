@@ -59,6 +59,7 @@ DEFAULTS: dict[str, object] = {
     "snd_charge_on": False,  "snd_charge": "@default:charging",
 
     # ── geral ───────────────────────────────────────────────
+    "eta": True,            # mostrar quanto tempo falta
     "poll_s": 8,
     "update_auto": False,   # consulta a rede: fica desligado por padrão
     "update_last": 0,       # epoch da última consulta
