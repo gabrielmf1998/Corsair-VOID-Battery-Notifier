@@ -109,4 +109,9 @@ class Checker(QObject):
         return True
 
     def _done(self) -> None:
-        self._thread = None
+        """Soltar a referência sem esperar dá "QThread destroyed while running":
+        entre o sinal `finished` e a saída de verdade ainda existe uma janela."""
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.wait(2000)
+            thread.deleteLater()
