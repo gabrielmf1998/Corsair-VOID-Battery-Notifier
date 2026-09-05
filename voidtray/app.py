@@ -269,11 +269,12 @@ class Tray(QSystemTrayIcon):
             self.eta_line.setText(e.text.capitalize())
             tip.append(e.text.capitalize())
             if e.kind == "empty" and e.rate:
-                tip.append(f"Measured drain: {e.rate:.1f} %/h "
-                           f"over the last {eta.human(e.span)}")
+                tip.append(f"Measured drain: {e.rate:.1f} %/h — "
+                           f"{int(e.drop)}% lost over {eta.human(e.observed)} "
+                           "watched")
             elif e.kind == "full" and e.rate:
-                tip.append(f"Measured charge: {e.rate:.1f} %/h, "
-                           f"from {e.learned} timed charge(s)")
+                tip.append(f"Measured charge: {e.rate:.1f} %/h, from "
+                           f"{e.learned} timed charge(s)")
         else:
             self.eta_line.setText("Time left: measuring…")
             self.eta_line.setToolTip(e.pending)

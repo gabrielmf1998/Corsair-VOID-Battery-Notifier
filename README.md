@@ -121,13 +121,19 @@ your machine instead:
 
 | | How the number is obtained |
 |---|---|
-| **On battery** | A least-squares fit over how fast the percentage actually falls in the recent window. The local slope is the right predictor, because a lithium discharge curve is not a straight line — what matters is the rate *now*. |
-| **Charging** | Cannot be watched live: the reading is voltage based and jumps to ~100% the moment the cable goes in, so the displayed level is frozen. What can be measured is a charge that *finished*: plugged in at X%, driver said `Full` after T → `(100-X)/T`. Or plugged in at X%, unplugged, reading settled at Y → `(Y-X)/T`. Both are real percentage gains over a stopwatch. The rate used is the **median** of the last timed charges. |
+| **On battery** | Every reading adds the time since the previous one and the level difference to an hourly tally. The drain is the total drop over the total time *actually watched*, so evidence accumulates across sessions and across days — turning the headset off cuts the pair, it does not throw the measurement away. |
+| **Charging** | Cannot be watched live: the reading is voltage based and jumps to ~100% the moment the cable goes in, so the displayed level is frozen. What can be measured is a charge that *finished*: plugged in at X%, driver said `Full` after T → `(100-X)/T`. Or plugged in at X%, unplugged, reading settled at Y → `(Y-X)/T`. Both are real percentage gains over a stopwatch. A charge timed end to end outranks a fragment, and anything under 5 %/h is thrown out — that is a cable that was not charging. |
 
-Until there is enough evidence — about 20 minutes of use and a 2% drop for the
-drain, one timed charge for the charge rate — the app says *what it is still
-waiting for* instead of printing a number. **Preferences → General → Time
-remaining** shows the measured rates, how many readings they rest on, and a
+**The first minutes after the headset powers on are discarded.** Measured on the
+author's machine: the reading fell 72% → 65% in four minutes, which is 105 %/h.
+No battery drains like that — it is the voltage sagging under load, the same
+effect that makes the reading jump when the cable goes in. Counting it would
+turn "no number" into "wrong number".
+
+Until there is enough evidence — 15 minutes watched and a 2% drop for the drain,
+one timed charge for the charge rate — the app says *what it is still waiting
+for, with the progress so far*, instead of printing a number. **Preferences →
+General → Time remaining** shows the measured rates, what they rest on, and a
 button to throw them away and start over. The same lines go into **Copy
 diagnostics**.
 
@@ -204,14 +210,14 @@ No compiler, no build step, no daemon of its own.
 ### Fedora / Fedora KDE, Nobara, and other RPM distros
 
 ```bash
-sudo dnf install ./corsair-void-battery-notifier-2.1.0-1.fc46.noarch.rpm
+sudo dnf install ./corsair-void-battery-notifier-2.1.1-1.fc46.noarch.rpm
 systemctl --user enable --now corsair-void-notifier
 ```
 
 ### Arch, CachyOS, EndeavourOS, Manjaro
 
 ```bash
-sudo pacman -U ./corsair-void-battery-notifier-2.1.0-1-any.pkg.tar.zst
+sudo pacman -U ./corsair-void-battery-notifier-2.1.1-1-any.pkg.tar.zst
 systemctl --user enable --now corsair-void-notifier
 ```
 

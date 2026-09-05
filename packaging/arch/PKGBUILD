@@ -1,6 +1,6 @@
 # Maintainer: Gabriel Marques Ferrarezi <110578985+gabrielmf1998@users.noreply.github.com>
 pkgname=corsair-void-battery-notifier
-pkgver=2.1.0
+pkgver=2.1.1
 pkgrel=1
 pkgdesc="Corsair VOID headset battery notifier for the system tray"
 arch=('any')

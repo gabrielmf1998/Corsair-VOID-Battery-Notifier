@@ -2,7 +2,7 @@
 %global bindir  corsair-void-notifier
 
 Name:           %{appname}
-Version:        2.1.0
+Version:        2.1.1
 Release:        1%{?dist}
 Summary:        Corsair VOID headset battery notifier for the system tray
 
